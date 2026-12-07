@@ -1,0 +1,170 @@
+From 2ef155d6b09bfdae239b29da24c1db19eb2ef8fc Mon Sep 17 00:00:00 2001
+From: [Redacted] <[Redacted]>
+Date: Tue, 18 Aug 2026 15:36:45 +0000
+Subject: [PATCH 1/2] tdx-encrypted-tdvm-image: drop RA-server dependency; TDX
+ 1.5 host compat
+
+- getting_key.sh returns a fixed key instead of contacting the RA server (no
+  RA server in the PoC environment)
+- hook-add-executables: drop RA client/SGX copy_exec lines
+- create-encrypted-td-img.sh: non-interactive luksFormat/open; drop RA-client
+  install; fix /dev/null and sgdisk --print typos
+- start-tdvm.sh: use the Intel TDX qemu fork, TDX 1.5 memory-backend + -bios,
+  and mask AVX/AVX-512 in the guest CPUID
+---
+ .../create-encrypted-td-img.sh                | 19 ++++++++-----------
+ .../initramfs-hooks/ubuntu/getting_key.sh     | 19 ++-----------------
+ .../ubuntu/hook-add-executables               | 15 +--------------
+ cczoo/tdx-encrypted-tdvm-image/start-tdvm.sh  | 13 ++++++++-----
+ 4 files changed, 19 insertions(+), 47 deletions(-)
+
+diff --git a/cczoo/tdx-encrypted-tdvm-image/create-encrypted-td-img.sh b/cczoo/tdx-encrypted-tdvm-image/create-encrypted-td-img.sh
+index fea9193..c0d600e 100755
+--- a/cczoo/tdx-encrypted-tdvm-image/create-encrypted-td-img.sh
++++ b/cczoo/tdx-encrypted-tdvm-image/create-encrypted-td-img.sh
+@@ -34,6 +34,9 @@ IMG_LUKS_MOUNT_DM="${IMG_LUKS_MOUNT_NAME}"
+ IMG_LUKS_MOUNT_NBD="/dev/nbd3"
+ IMG_LUKS_MOUNT="/tmp/luks-mnt-tmp"
+ 
++# PoC: fixed LUKS key (no RA server); must match getting_key.sh stub.
++LUKS_KEY="TDVM@tdvm123"
++
+ printinfo()
+ {
+ 	echo -e "\e[1;33m${@}\e[0m"
+@@ -50,7 +53,7 @@ unmount()
+ 		rmdir ${IMG_REF_MOUNT}
+ 	fi
+ 
+-	if mount | grep ${IMG_LUKS_MOUNT} > /dev/nul 2>&1; then
++	if mount | grep ${IMG_LUKS_MOUNT} > /dev/null 2>&1; then
+ 		umount -R ${IMG_LUKS_MOUNT}
+ 		rmdir ${IMG_LUKS_MOUNT}
+ 	fi
+@@ -98,7 +101,7 @@ make_new_disk_parts()
+ 	sgdisk --typecode=${IMG_LUKS_MOUNT_NR}:8309 ${dev}
+ 	sgdisk --change-name=${IMG_LUKS_MOUNT_NR}:${IMG_LUKS_MOUNT_NAME} ${dev}
+ 
+-	sgdisk --print ${nbd}
++	sgdisk --print ${dev}
+ }
+ 
+ update_fstab_entry()
+@@ -192,10 +195,10 @@ main()
+ 	# 4. Create LUKS partition
+ 	# the input key for LUKS partition should be restored in secret.json of ra-server
+ 	printinfo "Setting up LUKS encryption for the root partition..."
+-	cryptsetup luksFormat ${luks_partition}
++	printf '%s' "${LUKS_KEY}" | cryptsetup luksFormat --batch-mode --key-file=- ${luks_partition}
+ 
+ 	printinfo "Unlocking the LUKS partition for installation..."
+-	cryptsetup open ${luks_partition} ${IMG_LUKS_MOUNT_DM}
++	printf '%s' "${LUKS_KEY}" | cryptsetup open --key-file=- ${luks_partition} ${IMG_LUKS_MOUNT_DM}
+ 
+ 	# 5. Format partition
+ 	printinfo "Formatting ${IMG_BOOT_MOUNT_NAME} partition..."
+@@ -258,13 +261,7 @@ main()
+ 
+ 		echo "Instaling opening_disk script..."
+ 		cp -f opening_disk.sh ${IMG_LUKS_MOUNT}/sbin/
+-
+-		echo "Instaling Remote Attestation client..."
+-		rm -rf ../ra/ra-client/usr/bin/ra-client
+-                unzip ../ra/ra-client/usr/bin/ra-client.zip -d ../ra/ra-client/usr/bin/
+-                cp -rf ../ra/ra-client ${IMG_LUKS_MOUNT}/
+-                rm -rf ${IMG_LUKS_MOUNT}/ra-client/usr/bin/ra-client.zip
+-                sync
++		# PoC: remote-attestation client install removed (no RA server).
+ 		popd
+ 
+ 		execute_chroot ${IMG_LUKS_MOUNT} update-initramfs -u -k all
+diff --git a/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/getting_key.sh b/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/getting_key.sh
+index 351f4c5..00875fa 100755
+--- a/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/getting_key.sh
++++ b/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/getting_key.sh
+@@ -1,18 +1,3 @@
+ #!/bin/sh
+-
+-# get key via RA
+-APP_ID=luksKey
+-RA_SERVICE_ADDRESS=ra.service.com:50051
+-
+-try_count=0
+-while [ "$try_count" != "5" ]
+-do
+-    PASSWORD=`LD_LIBRARY_PATH=/usr/lib GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/usr/bin/roots.pem /usr/bin/ra-client -host=$RA_SERVICE_ADDRESS -key=$APP_ID | grep 'Secret' | awk -F ': ' '{print $2}'`
+-    if [ "$PASSWORD" == "RPC failed" ]; then
+-        try_count=$((try_count + 1))
+-    else
+-        echo $PASSWORD
+-        break
+-    fi
+-done
+-
++# PoC: return a fixed key directly instead of contacting the RA server.
++echo -n "TDVM@tdvm123"
+diff --git a/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/hook-add-executables b/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/hook-add-executables
+index 193b65c..0172f43 100755
+--- a/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/hook-add-executables
++++ b/cczoo/tdx-encrypted-tdvm-image/initramfs-hooks/ubuntu/hook-add-executables
+@@ -17,18 +17,5 @@ esac
+ 
+ copy_exec /sbin/opening_disk.sh
+ copy_exec /sbin/getting_key.sh
+-
+-
+-# For RA
+-copy_exec /etc/hosts
+-copy_exec /usr/bin/ra-client
+-copy_exec /usr/bin/roots.pem
+-copy_exec /usr/bin/dynamic_config.json
+-copy_exec /usr/lib/libsgx_urts.so.2
+-copy_exec /usr/lib/libsgx_enclave_common.so.1
+-
+-# For Debug
+-# copy_exec /usr/bin/nm
+-# copy_exec /usr/bin/ldd
+-# copy_exec /usr/lib/x86_64-linux-gnu/libbfd-2.30-113.el8.so
++# PoC: no RA client is shipped; getting_key.sh returns a fixed key.
+ 
+diff --git a/cczoo/tdx-encrypted-tdvm-image/start-tdvm.sh b/cczoo/tdx-encrypted-tdvm-image/start-tdvm.sh
+index b6554a3..080ffa4 100755
+--- a/cczoo/tdx-encrypted-tdvm-image/start-tdvm.sh
++++ b/cczoo/tdx-encrypted-tdvm-image/start-tdvm.sh
+@@ -8,7 +8,8 @@ CURR_DIR=$(readlink -f "$(dirname "$0")")
+ 
+ DISTRO=$(grep -w 'NAME' /etc/os-release)
+ if [[ "$DISTRO" =~ .*"Ubuntu".* ]]; then
+-    QEMU_EXEC="/usr/bin/qemu-system-x86_64"
++    # PoC: use the Intel TDX qemu fork (TDX 1.5 host).
++    QEMU_EXEC="/usr/local/bin/qemu-system-x86_64-tdx"
+     LEGACY_BIOS="/usr/share/seabios/bios.bin"
+ else
+     QEMU_EXEC="/usr/libexec/qemu-kvm"
+@@ -56,7 +57,8 @@ QEMU_CMD="${QEMU_EXEC} -accel kvm \
+           -m $MEM -vga none \
+           -monitor pty \
+           -no-hpet -nodefaults"
+-PARAM_CPU=" -cpu host,-kvm-steal-time,pmu=off"
++# PoC: mask AVX/AVX-512 (glibc 2.35.1 SIMD strcpy segfaults in this TDX env).
++PARAM_CPU=" -cpu host,-kvm-steal-time,pmu=off,-avx,-avx2,-avx512f,-avx512dq,-avx512ifma,-avx512cd,-avx512bw,-avx512vl,-avx512vbmi,-avx512vbmi2,-avx512vnni,-avx512bitalg,-avx512-vpopcntdq,-avx512-bf16,-avx512-fp16"
+ PARAM_MACHINE=" -machine q35"
+ 
+ usage() {
+@@ -191,9 +193,10 @@ process_args() {
+                 PARAM_CPU+=",tsc-freq=1000000000"
+             fi
+             # Note: "pic=no" could only be used in TD mode but not for non-TD mode
+-            PARAM_MACHINE+=",pic=no,kernel_irqchip=split,kvm-type=tdx,confidential-guest-support=tdx"
+-            QEMU_CMD+=" -device loader,file=${OVMF_CODE},id=fd0"
+-            QEMU_CMD+=",config-firmware-volume=${OVMF_VARS}"
++            # PoC: TDX 1.5 gmem backend (memory-backend + hpet=off).
++            PARAM_MACHINE+=",pic=off,kernel_irqchip=split,kvm-type=tdx,confidential-guest-support=tdx,memory-backend=mem0,hpet=off"
++            QEMU_CMD+=" -object memory-backend-ram,id=mem0,size=${MEM},private=on"
++            QEMU_CMD+=" -bios ${OVMF_CODE}"
+             QEMU_CMD+=" -object tdx-guest,id=tdx,quote-generation-service=vsock:2:4050"
+             if [[ ${QUOTE_TYPE} == "tdvmcall" ]]; then
+                 QEMU_CMD+=",quote-generation-service=vsock:2:4050"
+-- 
+2.55.0
+

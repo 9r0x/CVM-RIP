@@ -1,0 +1,6 @@
+/build/
+/kernel/
+*.img
+*.qcow2
+*.key
+calib

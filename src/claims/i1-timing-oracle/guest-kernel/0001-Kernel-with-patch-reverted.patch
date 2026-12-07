@@ -1,0 +1,30 @@
+From 7d1b25b3749952935ae4ce4848640a8bfd85bee0 Mon Sep 17 00:00:00 2001
+From: [Redacted] <[Redacted]>
+Date: Mon, 11 May 2026 22:34:51 +0000
+Subject: [PATCH 1/2] Kernel with patch reverted
+
+---
+ drivers/md/dm-integrity.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/md/dm-integrity.c b/drivers/md/dm-integrity.c
+index ba5263105..85db9a1bf 100644
+--- a/drivers/md/dm-integrity.c
++++ b/drivers/md/dm-integrity.c
+@@ -1442,8 +1442,11 @@ static int dm_integrity_rw_tag(struct dm_integrity_c *ic, unsigned char *tag, se
+ 			/* e.g.: op == TAG_CMP */
+ 
+ 			if (likely(is_power_of_2(ic->tag_size))) {
+-				if (unlikely(crypto_memneq(dp, tag, to_copy)))
+-					goto thorough_test;
++				if (unlikely(memcmp(dp, tag, to_copy)))
++					if (unlikely(!ic->discard) ||
++					    unlikely(memchr_inv(dp, DISCARD_FILLER, to_copy) != NULL)) {
++						goto thorough_test;
++				}
+ 			} else {
+ 				unsigned int i, ts;
+ thorough_test:
+-- 
+2.53.0
+

@@ -1,0 +1,41 @@
+dm-integrity: fix the 'fix_hmac' option
+
+When the "fix_hmac" argument is used, dm-integrity is supposed to check
+the superblock with the journal_mac. However, there was a logic bug in
+the code - the code only checked the superblock mac if the bit
+SB_FLAG_FIXED_HMAC was set in the superblock. So, the attacker could
+clear this bit and bypass the checking trivially.
+
+This commit changes dm-integrity so that when the user specified the
+"fix_hmac" flag and the superblock doesn't have the bit
+SB_FLAG_FIXED_HMAC set, the activation is aborted with an error.
+
+Unfortunatelly, there's a bug in the integritysetup tool that when using
+the 'open' command it passes the "fix_hmac" argument to the kernel even
+if the user specified --integrity-legacy-hmac. The bug will be fixed in
+the upcoming 2.8.7 release.
+
+---
+ drivers/md/dm-integrity.c |    9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+Index: linux-2.6/drivers/md/dm-integrity.c
+===================================================================
+--- linux-2.6.orig/drivers/md/dm-integrity.c	2026-06-30 21:04:24.000000000 +0200
++++ linux-2.6/drivers/md/dm-integrity.c	2026-07-07 16:28:00.000000000 +0200
+@@ -5128,6 +5128,15 @@ static int dm_integrity_ctr(struct dm_ta
+ 		ti->error = "Journal mac mismatch";
+ 		goto bad;
+ 	}
++	if (ic->fix_hmac && !(ic->sb->flags & cpu_to_le32(SB_FLAG_FIXED_HMAC)) && ic->journal_mac_alg.key_string) {
++		/*
++		 * If this happens, upgrade to integritysetup 2.8.7 and use the
++		 * argument --integrity-legacy-hmac when using the open command
++		 */
++		r = -EINVAL;
++		ti->error = "fix_hmac is on the command line but not in the superblock";
++		goto bad;
++	}
+ 
+ 	get_provided_data_sectors(ic);
+ 	if (!ic->provided_data_sectors) {

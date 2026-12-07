@@ -1,0 +1,85 @@
+From 1dfbf697004ca7837c517de773b1836e31136509 Mon Sep 17 00:00:00 2001
+From: [Redacted] <[Redacted]>
+Date: Wed, 19 Aug 2026 14:19:35 +0000
+Subject: [PATCH 3/3] add panic=1 fix to fail closed on mount failure
+
+---
+ poc/poc.sh | 42 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/poc/poc.sh b/poc/poc.sh
+index 50841a8..2b7fdbc 100755
+--- a/poc/poc.sh
++++ b/poc/poc.sh
+@@ -9,6 +9,7 @@ PASS=testpassphrase
+ LOG="$DIR/logs"
+ mkdir -p "$LOG"
+ sock=/tmp/sevguest-serial.sock
++FIX="${FIX:-0}"
+ 
+ say()  { printf '\n==> %s\n' "$*"; }
+ 
+@@ -138,6 +139,18 @@ plant_payload() {
+   sudo qemu-nbd -d "$nbd"
+ }
+ 
++apply_fix() {
++  local nbd mnt
++  nbd=$(nbd_attach "$IMG")
++  wait_blk "${nbd}p1" 30 || { echo "   partition ${nbd}p1 missing"; exit 1; }
++  mnt=$(mktemp -d)
++  sudo mount "${nbd}p1" "$mnt"
++  sudo sed -i -e '/^[[:space:]]*linux[[:space:]]/ { / panic=1/ ! s/$/ panic=1/ }' \
++      "$mnt/grub/grub.cfg"
++  sudo umount "$mnt" && rmdir "$mnt"
++  sudo qemu-nbd -d "$nbd"
++  echo "   [fix] panic=1 appended to the GRUB kernel command line"
++}
+ 
+ observe_rescue() {
+   say "Step 3/4 - boot corrupted guest: unlock OK, mount fails, emergency shell"
+@@ -165,6 +178,26 @@ observe_rescue() {
+     | grep -aE "cryptsetup: luks-rootfs|Gave up|ALERT|BusyBox|Invalid argument|plaintext_read|:64:logon|keygrab: (skcipher|crypt_half|tweak_half|key=)" | head -18
+ }
+ 
++observe_fix() {
++  say "Step 3/4 - boot corrupted guest with panic=1: panics, no shell"
++  rm -f "$sock" "$LOG/fix-boot.log"
++  touch "$LOG/fix-boot.log"
++  boot_guest "$LOG/fix-boot.log"
++  for _ in $(seq 1 60); do grep -aq "Rebooting automatically due to panic=" "$LOG/fix-boot.log" && break; sleep 3; done
++  sleep 2
++  if grep -aq "(initramfs)" "$LOG/fix-boot.log"; then
++    echo "   FIX FAILED: emergency shell still appeared"
++    pkill -f "qemu-system.*guest.qcow2" 2>/dev/null || true
++    exit 1
++  fi
++  if grep -aq "Rebooting automatically due to panic=" "$LOG/fix-boot.log"; then
++    echo "   FIX VERIFIED: panic=1 -> automatic reboot, no emergency shell"
++  else
++    echo "   panic message not observed (guest may have halted instead)"
++  fi
++  pkill -f "qemu-system.*guest.qcow2" 2>/dev/null || true
++  sleep 2
++}
+ 
+ check_magic() {
+   [ "$(sudo dd if="/dev/mapper/$1" bs=1 skip=$((262144*512+56)) count=2 status=none 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "53ef" ]
+@@ -207,7 +240,12 @@ done
+ 
+ corrupt
+ plant_payload
+-observe_rescue
+-verify_volume_key
++if [ "$FIX" = "1" ]; then
++  apply_fix
++  observe_fix
++else
++  observe_rescue
++  verify_volume_key
++fi
+ 
+ say "DONE - see logs/ for full console captures"
+-- 
+2.55.0
+

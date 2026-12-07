@@ -1,0 +1,4 @@
+mnist.npz
+__pycache__/
+*.pyc
+figures/

@@ -1,0 +1,477 @@
+From 554cb86853167b8cf20da9d8e85318f106e12fa4 Mon Sep 17 00:00:00 2001
+From: [Redacted] <[Redacted]>
+Date: Mon, 15 Jun 2026 16:03:33 +0000
+Subject: [PATCH] npfsm
+
+---
+ arch/x86/kvm/Kconfig       |  16 +++++
+ arch/x86/kvm/Makefile      |   1 +
+ arch/x86/kvm/mmu/tdp_mmu.c |  87 +++++++++++++++++++++++++
+ arch/x86/kvm/npfsm.c       | 126 +++++++++++++++++++++++++++++++++++++
+ arch/x86/kvm/svm/sev.c     |  28 +++++++++
+ arch/x86/kvm/svm/svm.c     |  11 ++++
+ include/linux/npfsm.h      | 106 +++++++++++++++++++++++++++++++
+ 7 files changed, 375 insertions(+)
+ create mode 100644 arch/x86/kvm/npfsm.c
+ create mode 100644 include/linux/npfsm.h
+
+diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
+index 278f08194..a7d6d0a32 100644
+--- a/arch/x86/kvm/Kconfig
++++ b/arch/x86/kvm/Kconfig
+@@ -169,6 +169,22 @@ config KVM_AMD_SEV
+ 	  Encrypted State (SEV-ES), and Secure Encrypted Virtualization with
+ 	  Secure Nested Paging (SEV-SNP) technologies on AMD processors.
+ 
++config NPFSM
++	bool "NPFSM SEV-SNP NPF debugging-instrument hooks"
++	depends on KVM_AMD_SEV && X86_64
++	depends on PERF_EVENTS	# npfsm.ko's per-vCPU retired-instruction counter
++	help
++	  Add the narrow, exported KVM hooks used by the out-of-tree npfsm.ko
++	  debugging instrument: an SRCU-protected callback in the SVM nested-
++	  page-fault path (which may park the faulting vCPU until userspace
++	  answers), a VM-lookup-by-pid helper, and a leaf-NPT-SPTE permission
++	  editor that forces nested page faults on a chosen set of guest GFNs.
++	  These recover a page-granular execution trace of an SEV-SNP guest from
++	  the host (NPF-driven tracing + A->B->A call-pattern location). With no
++	  module registered the NPF hook is a single predicted branch.
++
++	  If unsure, say N.
++
+ config KVM_IOAPIC
+ 	bool "I/O APIC, PIC, and PIT emulation"
+ 	default y
+diff --git a/arch/x86/kvm/Makefile b/arch/x86/kvm/Makefile
+index c4b8950c7..bddcefd4c 100644
+--- a/arch/x86/kvm/Makefile
++++ b/arch/x86/kvm/Makefile
+@@ -9,6 +9,7 @@ kvm-y			+= x86.o emulate.o irq.o lapic.o cpuid.o pmu.o mtrr.o \
+ 			   debugfs.o mmu/mmu.o mmu/page_track.o mmu/spte.o
+ 
+ kvm-$(CONFIG_X86_64) += mmu/tdp_iter.o mmu/tdp_mmu.o
++kvm-$(CONFIG_NPFSM)	+= npfsm.o
+ kvm-$(CONFIG_KVM_IOAPIC) += i8259.o i8254.o ioapic.o
+ kvm-$(CONFIG_KVM_HYPERV) += hyperv.o
+ kvm-$(CONFIG_KVM_XEN)	+= xen.o
+diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
+index c5734ca5c..1f3f136ee 100644
+--- a/arch/x86/kvm/mmu/tdp_mmu.c
++++ b/arch/x86/kvm/mmu/tdp_mmu.c
+@@ -10,6 +10,7 @@
+ 
+ #include <asm/cmpxchg.h>
+ #include <trace/events/kvm.h>
++#include <linux/npfsm.h>
+ 
+ /* Initializes the TDP MMU for the VM, if enabled. */
+ void kvm_mmu_init_tdp_mmu(struct kvm *kvm)
+@@ -2020,3 +2021,89 @@ u64 *kvm_tdp_mmu_fast_pf_get_last_sptep(struct kvm_vcpu *vcpu, gfn_t gfn,
+ 	 */
+ 	return rcu_dereference(sptep);
+ }
++
++#ifdef CONFIG_NPFSM
++/*
++ * NPFSM leaf-NPT-SPTE editor (REQUIREMENT.md R1).
++ *
++ * Modelled on write_protect_gfn(): walk to the leaf SPTE for one gfn under
++ * mmu_lock held for write and zap it to non-present, so the next access NPFs.
++ * The guest is assumed nokaslr with 4K-mapped R pages, so the leaf is normally a
++ * 4K PTE; if a hugepage leaf ever backs the gfn it is zapped whole (refaults the
++ * entire 2MB/1GB - benign but imprecise, see sec.3).
++ * Zapping a present leaf is exactly what tdp_mmu_zap_leafs() does; KVM re-maps
++ * the page present on the next genuine guest access (RET_PF_FIXED), which is how
++ * "make present" happens implicitly - we never set it ourselves.
++ */
++static bool npfsm_edit_leaf(struct kvm *kvm, struct kvm_mmu_page *root,
++			    gfn_t gfn, u32 mask)
++{
++	struct tdp_iter iter;
++	bool changed = false;
++
++	if (!(mask & NPFSM_PERM_NP))
++		return false;		/* mask 0: leave present, nothing to do */
++
++	/*
++	 * Two locks, both required (standard KVM TDP "walk under write-lock"):
++	 * the caller holds write_lock(&kvm->mmu_lock), which serialises the
++	 * structural SPTE edit (tdp_mmu_iter_set_spte's non-atomic path); the
++	 * rcu_read_lock here protects the for_each_tdp_pte walk itself, since the
++	 * iterator dereferences page-table pointers a concurrent zap may RCU-free.
++	 */
++	rcu_read_lock();
++	for_each_tdp_pte_min_level(iter, kvm, root, PG_LEVEL_4K, gfn, gfn + 1) {
++		if (!is_shadow_present_pte(iter.old_spte) ||
++		    !is_last_spte(iter.old_spte, iter.level))
++			continue;
++
++		tdp_mmu_iter_set_spte(kvm, &iter, SHADOW_NONPRESENT_VALUE);
++		changed = true;
++		break;	/* one leaf maps this gfn */
++	}
++	rcu_read_unlock();
++
++	return changed;
++}
++
++int npfsm_set_gfn_perm_range(struct kvm *kvm, const struct npfsm_gfn_perm *batch,
++			     int n)
++{
++	struct kvm_mmu_page *root;
++	gfn_t lo = 0, hi = 0;
++	bool any = false;
++	int i, changed = 0;
++
++	if (n <= 0 || !batch)
++		return 0;
++	if (!tdp_mmu_enabled)
++		return -EOPNOTSUPP;
++
++	write_lock(&kvm->mmu_lock);
++	for (i = 0; i < n; i++) {
++		gfn_t gfn = batch[i].gfn;
++		bool c = false;
++
++		/* DIRECT roots only: SNP has no mirror root, and editing a mirror
++		 * leaf (TDX) would KVM_BUG_ON in tdp_mmu_set_spte(). */
++		__for_each_tdp_mmu_root(kvm, root, -1, KVM_DIRECT_ROOTS)
++			c |= npfsm_edit_leaf(kvm, root, gfn, batch[i].mask);
++
++		if (c) {
++			changed++;
++			if (!any || gfn < lo)
++				lo = gfn;
++			if (!any || gfn > hi)
++				hi = gfn;
++			any = true;
++		}
++	}
++	/* One batched remote TLB flush for the whole transition (R1). */
++	if (any)
++		kvm_flush_remote_tlbs_range(kvm, lo, hi - lo + 1);
++	write_unlock(&kvm->mmu_lock);
++
++	return changed;
++}
++EXPORT_SYMBOL_GPL(npfsm_set_gfn_perm_range);
++#endif /* CONFIG_NPFSM */
+diff --git a/arch/x86/kvm/npfsm.c b/arch/x86/kvm/npfsm.c
+new file mode 100644
+index 000000000..7f6954688
+--- /dev/null
++++ b/arch/x86/kvm/npfsm.c
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * NPFSM in-tree KVM hooks (REQUIREMENT.md sec.10):
++ *   - npfsm_find_kvm_by_pid()                    : VM lookup by QEMU pid  (R1)
++ *   - npfsm_npf_{register,unregister,dispatch}() : SRCU NPF callback      (R2)
++ *
++ * The leaf-NPT-SPTE permission editor (R1) lives in mmu/tdp_mmu.c, where the
++ * private TDP-MMU iteration/SPTE helpers are. Everything here is exported with
++ * plain EXPORT_SYMBOL_GPL so the out-of-tree npfsm.ko mechanism module links it.
++ */
++#include <linux/kvm_host.h>
++#include <linux/npfsm.h>
++#include <linux/pid.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <linux/srcu.h>
++#include <linux/mutex.h>
++#include <linux/rcupdate.h>
++
++/* ------------------------------------------------------------------ R1 ----- */
++
++/*
++ * Find the live VM owned by QEMU process @pid and return it with a reference
++ * held (caller drops via kvm_put_kvm). We match on the creating task's
++ * mm_struct, which is what kvm->mm points at (set in kvm_create_vm()); matching
++ * on the mm rather than the bare pid survives pid reuse. kvm_get_kvm_safe()
++ * handles the race against a VM that is mid-teardown.
++ */
++struct kvm *npfsm_find_kvm_by_pid(pid_t pid)
++{
++	struct kvm *kvm, *found = NULL;
++	struct task_struct *task;
++	struct mm_struct *mm;
++	struct pid *pidp;
++
++	pidp = find_get_pid(pid);
++	if (!pidp)
++		return NULL;
++	task = get_pid_task(pidp, PIDTYPE_PID);
++	put_pid(pidp);
++	if (!task)
++		return NULL;
++
++	/* Only the pointer identity is needed; get_task_mm pins it briefly and
++	 * rejects kthreads / exiting tasks (returns NULL). */
++	mm = get_task_mm(task);
++	put_task_struct(task);
++	if (!mm)
++		return NULL;
++
++	mutex_lock(&kvm_lock);
++	list_for_each_entry(kvm, &vm_list, vm_list) {
++		if (kvm->mm == mm && kvm_get_kvm_safe(kvm)) {
++			found = kvm;
++			break;
++		}
++	}
++	mutex_unlock(&kvm_lock);
++
++	mmput(mm);
++	return found;
++}
++EXPORT_SYMBOL_GPL(npfsm_find_kvm_by_pid);
++
++/* ------------------------------------------------------------------ R2 ----- */
++
++/*
++ * The NPF callback is allowed to SLEEP (the module parks the faulting vCPU
++ * thread until userspace issues a command), so the hook is protected by SRCU,
++ * not classic RCU. synchronize_srcu() in npfsm_npf_unregister() blocks until
++ * every in-flight callback has returned - the module wakes all parked vCPUs
++ * before unregistering.
++ */
++DEFINE_STATIC_SRCU(npfsm_srcu);
++static npfsm_npf_cb_t __rcu npfsm_cb;
++static DEFINE_MUTEX(npfsm_reg_lock);
++
++int npfsm_npf_register(npfsm_npf_cb_t cb)
++{
++	int ret = 0;
++
++	if (!cb)
++		return -EINVAL;
++
++	mutex_lock(&npfsm_reg_lock);
++	if (rcu_access_pointer(npfsm_cb))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(npfsm_cb, cb);
++	mutex_unlock(&npfsm_reg_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(npfsm_npf_register);
++
++void npfsm_npf_unregister(void)
++{
++	mutex_lock(&npfsm_reg_lock);
++	rcu_assign_pointer(npfsm_cb, NULL);
++	mutex_unlock(&npfsm_reg_lock);
++
++	/* Wait out any callback still parked in the NPF path. */
++	synchronize_srcu(&npfsm_srcu);
++}
++EXPORT_SYMBOL_GPL(npfsm_npf_unregister);
++
++int npfsm_npf_dispatch(struct kvm_vcpu *vcpu, gpa_t gpa, u64 error_code,
++		       gpa_t vmsa_gpa)
++{
++	npfsm_npf_cb_t cb;
++	int ret = NPFSM_NPF_CONT;
++	int idx;
++
++	/* Zero-overhead fast path when no module is registered. */
++	if (likely(!rcu_access_pointer(npfsm_cb)))
++		return NPFSM_NPF_CONT;
++
++	idx = srcu_read_lock(&npfsm_srcu);
++	cb = srcu_dereference(npfsm_cb, &npfsm_srcu);
++	if (cb)
++		ret = cb(vcpu, gpa, error_code, vmsa_gpa);
++	srcu_read_unlock(&npfsm_srcu, idx);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(npfsm_npf_dispatch);
+diff --git a/arch/x86/kvm/svm/sev.c b/arch/x86/kvm/svm/sev.c
+index 0835c664f..6950151d4 100644
+--- a/arch/x86/kvm/svm/sev.c
++++ b/arch/x86/kvm/svm/sev.c
+@@ -19,6 +19,7 @@
+ #include <linux/misc_cgroup.h>
+ #include <linux/processor.h>
+ #include <linux/trace_events.h>
++#include <linux/npfsm.h>
+ #include <uapi/linux/sev-guest.h>
+ 
+ #include <asm/pkru.h>
+@@ -5156,3 +5157,30 @@ void sev_free_decrypted_vmsa(struct kvm_vcpu *vcpu, struct vmcb_save_area *vmsa)
+ 
+ 	free_page((unsigned long)vmsa);
+ }
++
++#ifdef CONFIG_NPFSM
++/*
++ * NPFSM (profile mode): decrypt the paused vCPU's VMSA and return its RIP.
++ *
++ * There is NO userspace ioctl to decrypt an SNP guest's VMSA on this kernel -
++ * KVM_SEV_DBG_DECRYPT is rejected for SNP guests (sev_mem_enc_ioctl, -EPERM).
++ * So NPFSM reuses the existing in-kernel decrypt (sev_decrypt_vmsa, also used by
++ * dump_vmcb()), which honours the guest's SNP_POLICY_DEBUG bit and issues
++ * SEV_CMD_SNP_DBG_DECRYPT. Called from the module's NPF callback while the vCPU
++ * is parked (state freshly saved in the VMSA); may sleep (PSP round-trip).
++ * Returns the guest RIP, or 0 if the policy forbids debug or the decrypt fails.
++ */
++u64 npfsm_capture_rip(struct kvm_vcpu *vcpu)
++{
++	struct vmcb_save_area *vmsa;
++	u64 rip = 0;
++
++	vmsa = sev_decrypt_vmsa(vcpu);
++	if (vmsa) {
++		rip = vmsa->rip;
++		sev_free_decrypted_vmsa(vcpu, vmsa);
++	}
++	return rip;
++}
++EXPORT_SYMBOL_GPL(npfsm_capture_rip);
++#endif /* CONFIG_NPFSM */
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+index 939b94418..7696f39c7 100644
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -30,6 +30,7 @@
+ #include <linux/smp.h>
+ #include <linux/string_choices.h>
+ #include <linux/mutex.h>
++#include <linux/npfsm.h>
+ 
+ #include <asm/apic.h>
+ #include <asm/msr.h>
+@@ -1885,6 +1886,16 @@ static int npf_interception(struct kvm_vcpu *vcpu)
+ 	if (rc > 0 && error_code & PFERR_GUEST_RMP_MASK)
+ 		sev_handle_rmp_fault(vcpu, fault_address, error_code);
+ 
++	/*
++	 * NPFSM (R2): on a resumed NPF, after mmu_lock is dropped and the fault
++	 * is handled, give the registered debugging instrument a chance to pause
++	 * this vCPU and report the access. Fast no-op when no module is loaded.
++	 * The callback may sleep (parks the vCPU until userspace answers).
++	 */
++	if (rc > 0)
++		npfsm_npf_dispatch(vcpu, fault_address, error_code,
++				   svm->sev_es.snp_vmsa_gpa);
++
+ 	return rc;
+ }
+ 
+diff --git a/include/linux/npfsm.h b/include/linux/npfsm.h
+new file mode 100644
+index 000000000..cfb5bf16a
+--- /dev/null
++++ b/include/linux/npfsm.h
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * NPFSM - host-side debugging instrument for SEV-SNP guests.
++ *
++ * The narrow, exported KVM hooks the out-of-tree npfsm.ko mechanism module is
++ * built on (REQUIREMENT.md sec.10). All policy/FSM lives in userspace (lab.py);
++ * the module is a thin, mode-agnostic mechanism; these four hooks are the only
++ * in-tree kernel changes:
++ *
++ *   R1  npfsm_find_kvm_by_pid()        VM lookup by QEMU pid       (kvm_main side)
++ *   R1  npfsm_set_gfn_perm_range()     leaf-NPT-SPTE editor            (tdp_mmu.c)
++ *   R2  npfsm_npf_{register,unregister,dispatch}()  SRCU NPF callback (npfsm.c+svm.c)
++ *   R2  npfsm_capture_rip()            VMSA-RIP decrypt, profile mode  (svm/sev.c)
++ *
++ * Exported with plain EXPORT_SYMBOL_GPL (not EXPORT_SYMBOL_FOR_KVM_INTERNAL,
++ * which restricts imports to the "kvm" module name) so npfsm.ko can link them.
++ */
++#ifndef _LINUX_NPFSM_H
++#define _LINUX_NPFSM_H
++
++#include <linux/types.h>
++#include <linux/kvm_types.h>
++
++struct kvm;
++struct kvm_vcpu;
++
++/* Permission bit for npfsm_set_gfn_perm{,_range}() (R1). */
++#define NPFSM_PERM_NP	0x1u	/* clear leaf SPTE -> NPF on any access          */
++
++struct npfsm_gfn_perm {
++	__u64 gfn;
++	__u32 mask;		/* NPFSM_PERM_NP, or 0 == leave present          */
++	__u32 __pad;
++};
++
++/* NPF hook callback return codes (R2). */
++#define NPFSM_NPF_CONT	0	/* resume the guest                              */
++
++/*
++ * NPF hook callback. Invoked from the SVM NPF path in the faulting vCPU thread,
++ * after mmu_lock is dropped and the fault has been handled, before VMRUN. It
++ * runs under SRCU and therefore MAY SLEEP - the module parks the vCPU here until
++ * userspace answers. @vmsa_gpa is the per-vCPU guest VMSA GPA for SNP
++ * (svm->sev_es.snp_vmsa_gpa). It is 0 (the field's zero-init, before the guest has
++ * published its VMSA GPA) or INVALID_PAGE (~0ull, KVM's "no GPA" sentinel) when
++ * unset - a real VMSA never lives at GPA 0 - so userspace must treat 0 or ~0ull as
++ * "unknown" and fall back to the VMSA GPA it already knows from the launch config.
++ * Return NPFSM_NPF_CONT to resume the guest.
++ */
++typedef int (*npfsm_npf_cb_t)(struct kvm_vcpu *vcpu, gpa_t gpa, u64 error_code,
++			      gpa_t vmsa_gpa);
++
++#ifdef CONFIG_NPFSM	/* bool config: #ifdef matches the .c-file guards */
++
++/*
++ * R1: resolve the struct kvm owned by QEMU process @pid (matched on its
++ * mm_struct). Returns with a reference held - drop it with kvm_put_kvm() - or
++ * NULL if no live VM is owned by that pid.
++ */
++struct kvm *npfsm_find_kvm_by_pid(pid_t pid);
++
++/*
++ * R1: apply a batch of leaf-NPT-SPTE edits under a single mmu_lock pass with a
++ * single batched remote TLB flush. Only NP (zap the leaf) is applied; "make
++ * present" is never an explicit op (KVM re-maps a faulting page present before
++ * the NPF hook runs). The caller MUST NOT NP the just-faulted gfn (it would
++ * re-fault forever; REQUIREMENT.md sec.5). Returns the number of GFNs whose leaf
++ * SPTE changed, or a negative errno.
++ */
++int npfsm_set_gfn_perm_range(struct kvm *kvm, const struct npfsm_gfn_perm *batch,
++			     int n);
++
++/*
++ * R2: register/unregister the module's NPF callback (one registrant at a time).
++ * npfsm_npf_unregister() drains in-flight callbacks via synchronize_srcu(), so
++ * the module must wake every parked vCPU before calling it.
++ */
++int  npfsm_npf_register(npfsm_npf_cb_t cb);
++void npfsm_npf_unregister(void);
++
++/*
++ * R2: dispatch site, called from npf_interception() in svm.c. Fast no-op
++ * (returns NPFSM_NPF_CONT, one predicted branch) when no callback is registered.
++ */
++int  npfsm_npf_dispatch(struct kvm_vcpu *vcpu, gpa_t gpa, u64 error_code,
++			gpa_t vmsa_gpa);
++
++/*
++ * Profile mode: decrypt the paused vCPU's VMSA (honouring SNP_POLICY_DEBUG) and
++ * return the guest RIP, or 0 if not permitted/available. Reuses the in-kernel
++ * sev_decrypt_vmsa() since SNP has no userspace debug-decrypt ioctl. Called from
++ * the module's NPF callback while the vCPU is parked; may sleep (PSP).
++ */
++u64  npfsm_capture_rip(struct kvm_vcpu *vcpu);
++
++#else /* !CONFIG_NPFSM */
++
++static inline int npfsm_npf_dispatch(struct kvm_vcpu *vcpu, gpa_t gpa,
++				     u64 error_code, gpa_t vmsa_gpa)
++{
++	return NPFSM_NPF_CONT;
++}
++
++#endif /* CONFIG_NPFSM */
++
++#endif /* _LINUX_NPFSM_H */
+-- 
+2.53.0
+

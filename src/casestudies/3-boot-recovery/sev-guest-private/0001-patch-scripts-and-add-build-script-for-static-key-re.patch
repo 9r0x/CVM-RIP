@@ -1,0 +1,416 @@
+From 4a40e383668884ded73bdb52fbdf7556c99fd663 Mon Sep 17 00:00:00 2001
+From: [Redacted] <[Redacted]>
+Date: Wed, 19 Aug 2026 14:11:17 +0000
+Subject: [PATCH 1/3] patch scripts and add build script for static key release
+
+---
+ .gitignore                                    |   9 ++
+ .../cryptsetup-initramfs/attestation-hook.sh  |  18 ---
+ attestation/cryptsetup-initramfs/get-disk-key | 134 +-----------------
+ poc/build.sh                                  |  33 +++++
+ poc/setup-sev.sh                              |  55 +++++++
+ scripts/create-luks-qemu-img.sh               |  39 +++--
+ 6 files changed, 130 insertions(+), 158 deletions(-)
+ create mode 100755 poc/build.sh
+ create mode 100755 poc/setup-sev.sh
+
+diff --git a/.gitignore b/.gitignore
+index e371cb1..d903741 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -7,3 +7,12 @@ fuzz-wrapper
+ src/*.o
+ tests/*.o
+ *.deb
++
++# PoC build artifacts
++poc/guest.qcow2
++poc/jammy-server-cloudimg-amd64-disk-kvm.img
++poc/OVMF_SEV.fd
++poc/id-block.bin
++poc/id-auth.bin
++poc/id-key.pem
++poc/logs/
+diff --git a/attestation/cryptsetup-initramfs/attestation-hook.sh b/attestation/cryptsetup-initramfs/attestation-hook.sh
+index a6810bc..de8eaa8 100755
+--- a/attestation/cryptsetup-initramfs/attestation-hook.sh
++++ b/attestation/cryptsetup-initramfs/attestation-hook.sh
+@@ -15,21 +15,3 @@ prereqs)
+ esac
+ 
+ . /usr/share/initramfs-tools/hook-functions
+-# Begin real processing below this line
+-
+-# Add the CCP module for retrieving the attestation report
+-manual_add_modules ccp
+-
+-# Add tar and curl to send the report to our attestation server
+-copy_exec /usr/bin/tar
+-copy_exec /usr/bin/curl
+-
+-# If the attestation server uses SSL, add the CA root certificate
+-#copy_file PEM /usr/local/share/ca-certificates/your-root-ca-cert.crt
+-
+-# Add the local build of openssl3
+-export LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/usr/local/lib64/
+-copy_exec /usr/local/bin/openssl
+-
+-# Add the userspace tool to request the attestation report
+-copy_exec /usr/bin/sev-guest-get-report
+diff --git a/attestation/cryptsetup-initramfs/get-disk-key b/attestation/cryptsetup-initramfs/get-disk-key
+index 309be74..7f77389 100755
+--- a/attestation/cryptsetup-initramfs/get-disk-key
++++ b/attestation/cryptsetup-initramfs/get-disk-key
+@@ -1,134 +1,6 @@
+ #!/bin/sh
+ 
+-#set -x
++PASSPHRASE="testpassphrase"
+ 
+-export LD_LIBRARY_PATH=/usr/local/lib64
+-
+-ATTESTATION_SERVER="sev-repo.multipass"
+-ATTESTATION_IP="192.168.0.51"
+-ATTESTATION_SERVER_CA_CERT="/usr/local/share/ca-certificates/jlarrew-root-ca-cert.crt"
+-DISK_KEY_URL="https://${ATTESTATION_SERVER}/cgi-bin/disk-key.sh"
+-
+-stderr()
+-{
+-	echo "${@}" > /dev/stderr
+-}
+-
+-die()
+-{
+-	stderr "ERROR: ${@}"
+-	exit 1
+-}
+-
+-is_virtual_machine()
+-{
+-	dmesg | grep "Detected virtualization kvm" > /dev/null
+-}
+-
+-send_report()
+-{
+-	local report=${1}
+-	local pubkey=${2}
+-
+-	[ -z "${report}" ] && die "${FUNCNAME[0]}: report filename is required."
+-	[ -z "${pubkey}" ] && die "${FUNCNAME[0]}: pubkey filename is required."
+-
+-	local tarball=report.tar.gz
+-	tar -zcf ${tarball} ${report} ${pubkey}
+-
+-	curl --proto =https --cacert ${ATTESTATION_SERVER_CA_CERT} \
+-	     --data-binary @${tarball} -H "Content-Type: application/octet-stream" \
+-	     ${DISK_KEY_URL}
+-}
+-
+-setup_network()
+-{
+-	local network_online=/tmp/network_online
+-
+-	if [ -r ${network_online} ]; then
+-		return
+-	fi
+-
+-	local dev=$(ip address show | grep -m 1 -o "enp[0-9]s[0-9]")
+-
+-	if [ -n "${dev}" ]; then
+-		ip link set dev ${dev} up
+-		dhclient ${dev}
+-		touch ${network_online}
+-	fi
+-
+-	echo "${ATTESTATION_IP} ${ATTESTATION_SERVER}" >> /etc/hosts
+-}
+-
+-generate_keypair()
+-{
+-	local keypair=${1}
+-	local pubkey=${2}
+-
+-	[ -z "${keypair}" ] && die "${FUNCNAME[0]}: keypair filename is required."
+-	[ -z "${pubkey}"  ] && die "${FUNCNAME[0]}: pubkey filename is required."
+-
+-	openssl genpkey -quiet -algorithm rsa -out ${keypair}
+-	openssl pkey -in ${keypair} -pubout -out ${pubkey}
+-}
+-
+-main()
+-{
+-	# Change to a safe temporary directory
+-	local cwd=$(pwd)
+-	local work_dir=attestation
+-	[ ! -d ${work_dir} ] && mkdir -p ${work_dir}
+-	cd ${work_dir}
+-
+-	# Ensure that we're running in guest mode
+-	if [ ! is_virtual_machine ]; then
+-		die "not a virtual machine!"
+-	fi
+-
+-	if ! setup_network; then
+-		die "Network setup failed!"
+-	fi
+-
+-	local keypair=wrap-key.pem
+-	local pubkey=wrap-key.pub
+-	if ! generate_keypair ${keypair} ${pubkey}; then
+-		die "RSA key generation failed!"
+-	fi
+-
+-	# Retrieve the SNP attestation report
+-	modprobe ccp
+-	local report=guest_report.bin
+-	sev-guest-get-report -f ${pubkey} ${report} > /dev/null
+-	if [ "$?" -ne 0 ]; then
+-		die "Failed to retrieve the attestation report!"
+-	fi
+-
+-	# Send the report to the attestation server
+-	send_report ${report} ${pubkey} > cgi_response
+-	if [ ! -s cgi_response ]; then
+-		die "Failed to send attestation report!"
+-	fi
+-
+-	if ! grep "key=" cgi_response > /dev/null; then
+-		die "Attestation failed."
+-	fi
+-
+-	stderr "Attestation successful!"
+-
+-	# Extract the disk key and print it to stdout.
+-	# NOTE: the trailing '\n' character must be removed.
+-	local wrapped_key=$(grep -m 1 -w -o "key=[^ ]*" cgi_response | \
+-				sed -e 's/^key=//' | \
+-				tr -d '\n')
+-
+-	# Decrypt the wrapped disk key and print it to stdout
+-	echo -n ${wrapped_key} | \
+-		openssl enc -d -base64 -A | \
+-		openssl pkeyutl -inkey ${keypair} -decrypt
+-
+-	# Cleanup
+-	cd ${cwd}
+-	rm -rf ${work_dir}
+-}
+-
+-main $@
++printf '%s' "${PASSPHRASE}"
++exit 0
+diff --git a/poc/build.sh b/poc/build.sh
+new file mode 100755
+index 0000000..af2a3e7
+--- /dev/null
++++ b/poc/build.sh
+@@ -0,0 +1,33 @@
++#!/bin/bash
++set -euo pipefail
++
++DIR="$(cd "$(dirname "$0")" && pwd)"
++REPO="$(dirname "$DIR")"
++
++IMG="${1:-$DIR/guest.qcow2}"
++SIZE="${SIZE:-20G}"
++REF_IMG="$DIR/jammy-server-cloudimg-amd64-disk-kvm.img"
++REF_URL="https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64-disk-kvm.img"
++
++say() { printf '\n==> %s\n' "$*"; }
++
++command -v qemu-img >/dev/null || { echo "missing: qemu-img"; exit 1; }
++
++"$DIR/setup-sev.sh"
++
++if [ ! -f "$REF_IMG" ]; then
++	say "Downloading jammy cloud image (once)"
++	curl -sL -o "$REF_IMG.part" "$REF_URL"
++	mv "$REF_IMG.part" "$REF_IMG"
++fi
++
++say "Building $IMG"
++(
++	cd "$REPO"
++	sudo ./scripts/create-luks-qemu-img.sh "$REF_IMG" "$IMG" "$SIZE" \
++		linux-generic-hwe-22.04
++)
++
++sudo chown "$(id -u):$(id -g)" "$IMG"
++
++say "Done. Image: $IMG"
+diff --git a/poc/setup-sev.sh b/poc/setup-sev.sh
+new file mode 100755
+index 0000000..a93c97c
+--- /dev/null
++++ b/poc/setup-sev.sh
+@@ -0,0 +1,55 @@
++#!/bin/bash
++set -euo pipefail
++
++DIR="$(cd "$(dirname "$0")" && pwd)"
++OVMF="$DIR/OVMF_SEV.fd"
++ID_BLOCK="$DIR/id-block.bin"
++ID_AUTH="$DIR/id-auth.bin"
++ID_KEY="$DIR/id-key.pem"
++VCPUS="${VCPUS:-4}"
++VCPU_TYPE="${VCPU_TYPE:-EPYC-v4}"
++POLICY="${POLICY:-0x30000}"
++
++say() { printf '\n==> %s\n' "$*"; }
++
++command -v snpguest >/dev/null || { echo "missing: snpguest"; exit 1; }
++command -v openssl >/dev/null || { echo "missing: openssl"; exit 1; }
++
++if [ -f "$OVMF" ]; then
++	say "OVMF_SEV.fd present, skipping OVMF build"
++else
++	EDK2_DIR="${EDK2_DIR:-}"
++	[ -f "$EDK2_DIR/OvmfPkg/AmdSev/AmdSevX64dbg.dsc" ] || {
++		echo "missing OVMF_SEV.fd; set EDK2_DIR to an edk2 tree with OvmfPkg/AmdSev/AmdSevX64dbg.dsc"
++		exit 1
++	}
++	say "Building SNP OVMF from $EDK2_DIR"
++	(
++		cd "$EDK2_DIR"
++		export PATH="$EDK2_DIR/BaseTools/BinWrappers/PosixLike:$PATH"
++		./OvmfPkg/build.sh -a X64 -b DEBUG -t GCC5 \
++			-D DEBUG_ON_SERIAL_PORT=TRUE \
++			-p OvmfPkg/AmdSev/AmdSevX64dbg.dsc
++		cp -f Build/AmdSevDbg/DEBUG_GCC5/FV/OVMF.fd "$OVMF"
++	)
++fi
++
++need_regen=0
++[ -f "$ID_BLOCK" ] && [ -f "$ID_AUTH" ] || need_regen=1
++[ "$need_regen" = 0 ] && [ "$OVMF" -nt "$ID_BLOCK" ] && need_regen=1
++
++if [ "$need_regen" = 0 ]; then
++	say "id-block/id-auth present and up to date"
++else
++	say "Generating guest identity"
++	[ -f "$ID_KEY" ] || openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$ID_KEY"
++	chmod 600 "$ID_KEY"
++
++	DIGEST=$(snpguest generate measurement --ovmf "$OVMF" \
++		--vcpus "$VCPUS" --vcpu-type "$VCPU_TYPE" --vmm-type QEMU)
++
++	snpguest generate id-block "$ID_KEY" "$ID_KEY" "$DIGEST" \
++		--policy "$POLICY" -i "$ID_BLOCK" -a "$ID_AUTH"
++fi
++
++say "SEV-SNP setup complete"
+diff --git a/scripts/create-luks-qemu-img.sh b/scripts/create-luks-qemu-img.sh
+index 6349158..0926a7a 100755
+--- a/scripts/create-luks-qemu-img.sh
++++ b/scripts/create-luks-qemu-img.sh
+@@ -8,6 +8,8 @@ trap cleanup ERR EXIT
+ DEFAULT_IMG_NAME="encrypted.qcow2"
+ DEFAULT_IMG_SIZE="20G"
+ 
++PASSPHRASE="${PASSPHRASE:-testpassphrase}"
++
+ LINUX_RESERVED_PART_CODE="8300"
+ 
+ BOOT_PART_NR="1"
+@@ -169,9 +171,12 @@ run_chroot_cmd()
+ 		${@}
+ 
+ 	# Unmount virtual filesystems
+-	umount ${resolv}
+-	umount ${new_root}/dev{/pts,}
+-	umount ${new_root}/{sys,proc,run}
++	umount -l ${resolv} 2>/dev/null || true
++	umount -l ${new_root}/dev/pts 2>/dev/null || true
++	umount -l ${new_root}/dev 2>/dev/null || true
++	umount -l ${new_root}/sys 2>/dev/null || true
++	umount -l ${new_root}/proc 2>/dev/null || true
++	umount -l ${new_root}/run 2>/dev/null || true
+ }
+ 
+ main()
+@@ -230,16 +235,17 @@ main()
+ 	# Setup LUKS on the root partition
+ 	echo
+ 	highlight "Setting up LUKS encryption for the root partition..."
+-	cryptsetup luksFormat ${luks_partition}
++	echo -n "${PASSPHRASE}" | cryptsetup luksFormat ${luks_partition} -
+ 
+ 	echo
+ 	highlight "Unlocking the LUKS partition for installation..."
+-	cryptsetup open ${luks_partition} ${LUKS_DM_NAME}
++	echo -n "${PASSPHRASE}" | cryptsetup open ${luks_partition} ${LUKS_DM_NAME} -
+ 
+ 	# Format filesystems
+ 	echo
+ 	highlight "Formatting ${BOOT_PART_NAME} partition..."
+-	mkfs.ext4 -L ${BOOT_PART_LABEL} ${boot_partition}
++	# Disable features the guest's grub (2.06) cannot read
++	mkfs.ext4 -O '^orphan_file,^metadata_csum_seed' -L ${BOOT_PART_LABEL} ${boot_partition}
+ 
+ 	echo
+ 	highlight "Formatting ${EFI_PART_NAME} partition..."
+@@ -253,6 +259,11 @@ main()
+ 	highlight "Copying files from reference image to LUKS image..."
+ 	dd if=${ref_rootfs} of=/dev/mapper/${LUKS_DM_NAME} status=progress
+ 
++	# The reference rootfs is much smaller than the LUKS partition
++	highlight "Resizing root filesystem to fill the LUKS partition..."
++	e2fsck -f -y /dev/mapper/${LUKS_DM_NAME} >/dev/null 2>&1 || true
++	resize2fs /dev/mapper/${LUKS_DM_NAME}
++
+ 	# Mount the image files
+ 	local ref_mnt=${REF_MNT}
+ 	local luks_mnt=${LUKS_MNT}
+@@ -292,7 +303,9 @@ main()
+ 	echo
+ 	highlight "Installing GRUB..."
+ 	mount ${efi_partition} ${luks_mnt}/boot/efi
+-	run_chroot_cmd ${luks_mnt} grub-install --target=x86_64-efi ${new_img_nbd}
++	# --removable installs to the OVMF fallback path \EFI\BOOT\BOOTX64.EFI
++	run_chroot_cmd ${luks_mnt} grub-install --target=x86_64-efi \
++		--efi-directory=/boot/efi --removable
+ 
+ 	# Install any packages
+ 	if [ "${#packages[@]}" -gt 0 ]; then
+@@ -305,13 +318,15 @@ main()
+ 		# an initrd. If this file is present, just remove it.
+ 		rm -f ${luks_mnt}/etc/default/grub.d/40-force-partuuid.cfg
+ 
++		run_chroot_cmd ${luks_mnt} apt-get update -qq
++
+ 		for pkg in ${packages[@]}; do
+ 			if [ -r ${pkg} ]; then
+ 				cp ${pkg} ${luks_mnt}/tmp
+ 				pkg="/tmp/$(basename ${pkg})"
+ 			fi
+ 
+-			run_chroot_cmd ${luks_mnt} apt install ${pkg}
++			run_chroot_cmd ${luks_mnt} apt-get install -y -qq ${pkg}
+ 
+ 			[ -f ${luks_mnt}/${pkg} ] && rm -f ${luks_mnt}/${pkg}
+ 		done
+@@ -323,7 +338,6 @@ main()
+ 
+ 	if [ "${ID}" == "ubuntu" -a -w ${luks_mnt}/etc/crypttab ]; then
+ 		# Add the scripts to retrieve the disk encryption key
+-		# via remote attestation
+ 		cp attestation/cryptsetup-initramfs/attestation-hook.sh \
+ 			${luks_mnt}/etc/initramfs-tools/hooks/
+ 		cp attestation/cryptsetup-initramfs/get-disk-key \
+@@ -343,6 +357,13 @@ main()
+ 	highlight "Updating GRUB Menu..."
+ 	cp ${luks_mnt}/etc/default/grub ${luks_mnt}/etc/default/grub.orig
+ 	echo "GRUB_DISABLE_OS_PROBER=true" >> ${luks_mnt}/etc/default/grub
++
++	sed -i -E '/console=ttyS0/! s/^GRUB_CMDLINE_LINUX_DEFAULT="([^"]*)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 console=ttyS0,115200n8"/' \
++		${luks_mnt}/etc/default/grub
++
++	run_chroot_cmd ${luks_mnt} touch /etc/cloud/cloud-init.disabled
++	run_chroot_cmd ${luks_mnt} systemctl mask systemd-networkd-wait-online.service
++
+ 	run_chroot_cmd ${luks_mnt} update-grub
+ 	mv ${luks_mnt}/etc/default/grub.orig ${luks_mnt}/etc/default/grub
+ 
+-- 
+2.55.0
+
