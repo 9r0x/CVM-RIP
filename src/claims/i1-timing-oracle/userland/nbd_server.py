@@ -1,16 +1,3 @@
-"""Minimal, correct read+write NBD server (pure Python 3 stdlib).
-
-Serves a backing image FILE over a UNIX socket, usable as a QEMU -drive backend.
-Newstyle FIXED handshake + option haggling (NBD_OPT_GO, NBD_OPT_EXPORT_NAME).
-Transmission: READ / WRITE / DISC / FLUSH with simple replies.
-
-NPFSM uses this so lab.py can BE the backend for the guest's dm-integrity trigger
-disk (/dev/vdb). The key property: NbdServer(sock, image, on_read=cb) invokes
-`cb(offset, length)` at the START of every NBD_CMD_READ and only sends the data
-reply AFTER the callback returns. lab.py hangs "NP the R range" on that callback,
-so the guest's dm-integrity processing (dm_integrity_rw_tag) is GUARANTEED to find
-R non-present and fault into the NPFSM hook. on_read may be None.
-"""
 
 import os
 import socket
@@ -64,16 +51,6 @@ NBD_ENOSPC = 28
 
 
 class NbdServer:
-    """Single-client newstyle-fixed NBD server backed by a file.
-
-    Parameters
-    ----------
-    sock_path : str   UNIX socket path to listen on.
-    image_path : str  backing image file (opened read+write).
-    on_read : callable or None
-        on_read(offset, length) invoked at the start of every NBD_CMD_READ,
-        before the data is read/sent.
-    """
 
     def __init__(self, sock_path, image_path, on_read=None):
         self.sock_path = sock_path
@@ -107,7 +84,7 @@ class NbdServer:
         self._thread = None
 
     def serve_forever(self):
-        """Accept one client at a time and serve until stop() is called."""
+
         try:
             while not self._stop.is_set():
                 try:
@@ -129,7 +106,7 @@ class NbdServer:
             self._cleanup()
 
     def start_thread(self):
-        """Convenience: run serve_forever() in a daemon thread."""
+
         self._thread = threading.Thread(target=self.serve_forever, daemon=True)
         self._thread.start()
         return self._thread
@@ -159,7 +136,7 @@ class NbdServer:
 
     @staticmethod
     def _recvn(conn, n):
-        """Read exactly n bytes or raise ConnectionError on early EOF."""
+
         buf = bytearray()
         while len(buf) < n:
             chunk = conn.recv(n - len(buf))
@@ -230,7 +207,7 @@ class NbdServer:
         )
 
     def _handle_go(self, conn, option, data):
-        """Handle NBD_OPT_GO / NBD_OPT_INFO. Returns True on success (ACK sent)."""
+
         if len(data) < 4:
             self._opt_reply(conn, option, NBD_REP_ERR_INVALID, b"")
             return False

@@ -8,6 +8,7 @@ rootfs/
 OVMF*.fd
 *.fd
 
+*.ko
 *.o
 *.mod
 *.mod.c
@@ -28,3 +29,7 @@ __pycache__/
 *.npz
 
 /results/
+
+src/claims/i1-timing-oracle/host-kernel/linux/
+src/claims/i1-timing-oracle/guest-kernel/linux/
+src/claims/i1-timing-oracle/userland/pmc_probe

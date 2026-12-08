@@ -105,7 +105,6 @@ static bool npfsm_ring_pop(struct npfsm_event *out)
 	return true;
 }
 
-
 static struct perf_event *npfsm_pmc_get(struct npfsm_vcpu *v)
 {
 	struct perf_event_attr attr = npfsm_pmc_attr;
@@ -154,7 +153,6 @@ static void npfsm_pmc_free_all(void)
 		}
 	}
 }
-
 
 static int npfsm_apply(bool r_except, u64 keep_gfn,
 		       const struct npfsm_perm *perms, u32 n, u64 spare_gfn)
@@ -216,7 +214,6 @@ static struct npfsm_perm *npfsm_copy_perms(u64 uptr, u32 n)
 	}
 	return p;
 }
-
 
 static int npfsm_npf_cb(struct kvm_vcpu *vcpu, gpa_t gpa, u64 error_code,
 			gpa_t vmsa_gpa)
@@ -329,7 +326,6 @@ static int npfsm_npf_cb(struct kvm_vcpu *vcpu, gpa_t gpa, u64 error_code,
 
 	return NPFSM_NPF_CONT;
 }
-
 
 static int npfsm_do_arm(struct npfsm_arm *a)
 {

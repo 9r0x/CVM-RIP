@@ -3,229 +3,283 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RESULTS="$ROOT/results"
-ALL="d1 d2 d3 i1 i2 i3 c1 c2 c3 case1 case2 case3"
-
-D2_ARGS="--reps 8 --bits 20 24 32 --cores 1 4 --rate-seconds 1.0"
+COMMON="$ROOT/src/common"
+CLAIMS="$ROOT/src/claims"
+CASES="$ROOT/src/casestudies"
+ALL="d1 d2 d3 i1 i2 i3 c1 c2 c3 case1 case2 case3 case4"
+FI_PRIMITIVE="${FI_PRIMITIVE:-i3}"
+GUEST_NEEDED="needs the guest VM (src/common/run.sh guest)"
 
 usage() {
   cat <<'EOF'
 Usage: ./run.sh <item> [<item> ...]   run one or more items
        ./run.sh full                  run every item, in order
        ./run.sh list                  list the items without running them
-       ./run.sh -h                    this help
 
-Items: d1 d2 d3  i1 i2 i3  c1 c2 c3  case1 case2 case3
+Items: d1 d2 d3  i1 i2 i3  c1 c2 c3  case1 case2 case3 case4
+
+Env:   FI_PRIMITIVE=i1|i2|i3   integrity bypass used by the case studies (default i3)
+
+FI_PRIMITIVE=i1 uses the timing oracle when the SEV-SNP guest of
+src/claims/i1-timing-oracle runs on this host; otherwise it computes the tag offline.
+
+With a guest running (src/common/run.sh guest), case1 and case2 also run their
+attacks inside it and c3 adds the pam_listfile login; otherwise those steps are info.
 EOF
 }
 
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-  B=$'\e[1m'; G=$'\e[32m'; R=$'\e[31m'; Y=$'\e[33m'; C=$'\e[36m'; DIM=$'\e[2m'; Z=$'\e[0m'
-else B= G= R= Y= C= DIM= Z=; fi
-
-have()    { command -v "$1" >/dev/null 2>&1; }
-have_py() { python3 -c "import $1" >/dev/null 2>&1; }
+has() { command -v "$1" >/dev/null 2>&1; }
+has_module() { python3 -c "import $1" >/dev/null 2>&1; }
+claim() { python3 "$CLAIMS/$1"; }
 
 LIST=0
-L=() S=() N=()
-record() { L+=("$1"); S+=("$2"); N+=("${3:-}"); }
+LABELS=() STATUSES=() NOTES=()
 
-do_step() {
-  local label="$1" logname="$2" log="$RESULTS/$2"; shift 2; [ "$1" = "--" ] && shift
-  printf '\n%s> %s%s\n' "$B" "$label" "$Z"
-  if [ "$LIST" = 1 ]; then printf '  %s(would run)%s\n' "$DIM" "$Z"; record "$label" PLAN; return; fi
-  local t0 t1; t0=$SECONDS
-  if "$@" >"$log" 2>&1; then
-    t1=$((SECONDS - t0))
-    printf '  %sPASS%s  %s(%ss, log: results/%s)%s\n' "$G" "$Z" "$DIM" "$t1" "$logname" "$Z"
-    record "$label" PASS
+run_step() {
+  local label="$1" logname="$2" log="$RESULTS/$2" t0 rc=0
+  shift 2
+  [ "$1" = "--" ] && shift
+  printf '\n> %s\n' "$label"
+  if [ "$LIST" = 1 ]; then LABELS+=("$label"); STATUSES+=(PLAN); NOTES+=(""); return; fi
+  t0=$SECONDS
+  "$@" >"$log" 2>&1 || rc=$?
+  LABELS+=("$label")
+  if [ "$rc" = 0 ]; then
+    printf '  PASS  %ss, results/%s\n' "$((SECONDS - t0))" "$logname"
+    STATUSES+=(PASS); NOTES+=("")
   else
-    local rc=$?; t1=$((SECONDS - t0))
-    printf '  %sFAIL%s  rc=%d %s(%ss, log: results/%s)%s\n' "$R" "$Z" "$rc" "$DIM" "$t1" "$logname" "$Z"
-    tail -n 12 "$log" | sed "s/^/    ${DIM}| /;s/$/${Z}/"
-    record "$label" FAIL "rc=$rc"
+    printf '  FAIL  rc=%d (%ss), results/%s\n' "$rc" "$((SECONDS - t0))" "$logname"
+    tail -n 8 "$log" | sed 's/^/    | /'
+    STATUSES+=(FAIL); NOTES+=("")
   fi
 }
-skip_step() {
-  printf '\n%s> %s%s\n  %sSKIP%s  %s\n' "$B" "$1" "$Z" "$Y" "$Z" "$2"
-  record "$1" SKIP "$2"
-}
-info_step() {
-  printf '\n%s> %s%s\n  %sINFO%s  %s\n        %s%s%s\n' "$B" "$1" "$Z" "$C" "$Z" "$2" "$DIM" "$3" "$Z"
-  record "$1" INFO "$2"
-}
+
+skip_step() { printf '\n> %s\n  SKIP  %s\n' "$1" "$2"; LABELS+=("$1"); STATUSES+=(SKIP); NOTES+=("$2"); }
+info_step() { printf '\n> %s\n  INFO  %s\n' "$1" "$2"; LABELS+=("$1"); STATUSES+=(INFO); NOTES+=("$2"); }
 
 item_d1() {
-  info_step "D1  Incomplete Default Protection" "src/claims/d1-incomplete-protection" \
-    "design-level claim, no code lab -- survey of default storage configurations (tab:defaults) in README.md"
+  local label="D1  replay of an old data/tag pair"
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has integritysetup && has mkfs.ext4 && has filefrag; }; then
+    run_step "$label" d1-replay.log -- claim d1-incomplete-protection/poc.py
+  else
+    skip_step "$label" "$SUDO_REASON"
+  fi
 }
 
 item_d2() {
-  do_step "D2  rate ceiling + birthday validation (tab:rate, tab:bday)" d2-measure.log -- \
-    bash -c "cd '$ROOT/src/claims/d2-nonce-lifetime' && python3 measure_collision.py $D2_ARGS --json '$RESULTS/d2-measure.json'"
-  if have_py matplotlib && have_py numpy; then
-    do_step "D2  projection plots (fig:colltime, fig:colltime-entropy)" d2-plots.log -- \
-      bash -c "cd '$ROOT/src/claims/d2-nonce-lifetime' && python3 plot_collision_time_split.py"
+  local rate="D2  IV generation rate (tab:rate)" forgery="D2  forgery under nonce reuse (fig:collision)"
+  local birthday="D2  birthday check (tab:bday)" plots="D2  projection plots (fig:colltime)"
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && { [ -d "/lib/modules/$(uname -r)/build" ] || sudo test -d "/lib/modules/$(uname -r)/build"; }; }; then
+    run_step "$rate" d2-rate.log -- python3 "$CLAIMS/d2-nonce-lifetime/rate.py" "$RESULTS/d2-rate.json"
   else
-    skip_step "D2  projection plots (fig:colltime, fig:colltime-entropy)" "needs python3 -m pip install numpy matplotlib"
+    skip_step "$rate" "needs sudo and kernel headers (apt install linux-headers-\$(uname -r))"
   fi
-  if have_py cryptography; then
-    head -c 32 /dev/urandom > "$RESULTS/k-key.bin"
-    do_step "D2  forgery under nonce reuse (fig:collision)" d2-forgery.log -- \
-      bash -c "cd '$ROOT/src/claims/d2-nonce-lifetime' && python3 forgery.py '$RESULTS/k-key.bin' /usr/bin/python3"
-    do_step "D2  nonce birthday timeline + scaled break (fig:colltime)" d2-birthday.log -- \
-      bash -c "cd '$ROOT/src/claims/d2-nonce-lifetime' && python3 birthday.py '$RESULTS/k-key.bin' 6600000 'default ceiling estimate'"
+  [ -f "$RESULTS/d2-rate.json" ] && D2_RATES="$RESULTS/d2-rate.json"
+  run_step "$birthday" d2-birthday.log -- claim d2-nonce-lifetime/birthday.py
+  if [ "$LIST" = 1 ] || has_module cryptography; then
+    [ "$LIST" = 1 ] || head -c 32 /dev/urandom > "$RESULTS/k-key.bin"
+    run_step "$forgery" d2-forgery.log -- \
+      python3 "$CLAIMS/d2-nonce-lifetime/forgery.py" "$RESULTS/k-key.bin" /usr/bin/python3
   else
-    skip_step "D2  forgery under nonce reuse (fig:collision)" "needs python3 -m pip install cryptography"
-    skip_step "D2  nonce birthday timeline + scaled break (fig:colltime)" "needs python3 -m pip install cryptography"
+    skip_step "$forgery" "needs the python3 cryptography module"
+  fi
+  if [ "$LIST" = 1 ] || { has_module matplotlib && has_module numpy; }; then
+    run_step "$plots" d2-plots.log -- \
+      python3 "$CLAIMS/d2-nonce-lifetime/plot_collision_time_split.py" ${D2_RATES:+"$D2_RATES"}
+  else
+    skip_step "$plots" "needs the python3 numpy and matplotlib modules"
   fi
 }
 
 item_d3() {
-  info_step "D3  XTS as an Impact Amplifier" "src/claims/d3-xts-amplifier -> src/casestudies/2-model-poisoning" \
-    "demonstrated by Case 2 (symlink); run 'case2' to reproduce the MNIST figure (fig:mnist)"
+  local label="D3  one XTS block stays within 16 bytes (bypass=$FI_PRIMITIVE)"
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has integritysetup && has cryptsetup; }; then
+    run_step "$label" d3-xts.log -- claim d3-xts-amplifier/poc.py
+  else
+    skip_step "$label" "$SUDO_REASON"
+  fi
 }
 
 item_i1() {
-  info_step "I1  tag-compare timing oracle (NPFSM)" "src/claims/i1-timing-oracle" \
-    "needs a patched SEV-SNP host kernel + AMD PMU; contains host-/guest-kernel patches, the npfsm module, userland probes, tools/"
+  info_step "I1  timing oracle (tab:impl)" "needs an AMD SEV-SNP host (src/claims/i1-timing-oracle)"
 }
 
 item_i2() {
-  if [ "$LIST" = 1 ] || { [ "$ROOT_OK" = 1 ] && have integritysetup && have losetup; }; then
-    do_step "I2  superblock tag-size downgrade (tab:impl)" i2-poc.log -- \
-      bash -c "cd '$ROOT/src/claims/i2-superblock-downgrade' && python3 poc.py"
-    do_step "I2  downgrade vs. authenticated superblock (poc_hardened)" i2-hardened.log -- \
-      bash -c "cd '$ROOT/src/claims/i2-superblock-downgrade' && python3 poc_hardened.py"
+  local label="I2  superblock downgrade: tag size 1, and recalculation on resume"
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has integritysetup; }; then
+    run_step "$label" i2-poc.log -- claim i2-superblock-downgrade/poc.py
   else
-    skip_step "I2  superblock tag-size downgrade (tab:impl)" "$ROOT_REASON"
-    skip_step "I2  downgrade vs. authenticated superblock (poc_hardened)" "$ROOT_REASON"
+    skip_step "$label" "$SUDO_REASON"
   fi
 }
 
 item_i3() {
-  if [ "$LIST" = 1 ] || { [ "$ROOT_OK" = 1 ] && have integritysetup && have losetup; }; then
-    do_step "I3  discard-filler bypass (tab:impl)" i3-poc.log -- \
-      bash -c "cd '$ROOT/src/claims/i3-discard-filler' && python3 poc.py"
+  local label="I3  discard-filler tag, no key"
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has integritysetup; }; then
+    run_step "$label" i3-poc.log -- claim i3-discard-filler/poc.py
   else
-    skip_step "I3  discard-filler bypass (tab:impl)" "$ROOT_REASON"
+    skip_step "$label" "$SUDO_REASON"
   fi
 }
 
 item_c1() {
-  info_step "C1  Ceding Control" "src/claims/c1-ceding-control -> src/casestudies/3-boot-recovery" \
-    "demonstrated by the boot key-recovery case study (symlink); needs SEV-SNP/TDX/KVM+swtpm; run 'case3'"
+  local label="C1  root=UUID= substitution"
+  if [ "$LIST" != 1 ] && { guest_up && { [ -w /dev/kvm ] || id -nG | tr ' ' '\n' | grep -qx kvm; }; }; then
+    run_step "$label" c1-root-substitution.log -- bash "$CLAIMS/c1-ceding-control/run.sh"
+  else
+    info_step "$label" "$GUEST_NEEDED and KVM"
+  fi
 }
 
 item_c2() {
-  info_step "C2  Leaking Secrets" "src/claims/c2-leaking-secrets -> src/casestudies/3-boot-recovery" \
-    "demonstrated by the boot key-recovery case study (symlink); needs SEV-SNP/TDX/KVM+swtpm; run 'case3'"
+  info_step "C2  key recovery from the failed-boot shell" "see case3"
 }
 
 item_c3() {
-  if ! make -C "$ROOT/src/claims/c3-fail-open/common" >"$RESULTS/c3-build.log" 2>&1; then
-    skip_step "C3  fail-open userspace survey (tab:failopen)" "make -C src/claims/c3-fail-open/common failed (see results/c3-build.log)"
-    return
-  fi
-  local us_cases=(
-    "01-line-readers/glibc-stdio:cc"
-    "01-line-readers/cpp-getline:c++"
-    "01-line-readers/go-bufio-scanner:go"
-    "02-metadata-guards/py-configparser:python3"
-    "02-metadata-guards/py-ospath-exists:python3"
-    "03-directory-enum/perl-readdir:perl"
-    "03-directory-enum/py-oswalk:python3"
-    "03-directory-enum/py-glob:python3"
-  )
-  local entry dir need label log
-  for entry in "${us_cases[@]}"; do
-    dir="${entry%%:*}"; need="${entry##*:}"
-    label="C3  fail-open: $dir"
-    log="c3-$(echo "$dir" | tr '/' '-').log"
-    if have "$need"; then
-      do_step "$label" "$log" -- bash "$ROOT/src/claims/c3-fail-open/$dir/run.sh"
+  local c
+  local -A TOOL=( [glibc-stdio]=cc [cpp-getline]=c++ [go-bufio-scanner]=go [py-configparser]=python3
+                  [py-ospath-exists]=python3 [perl-readdir]=perl [py-oswalk]=python3 [py-glob]=python3 )
+  local -A API=( [glibc-stdio]="glibc getline/fgets/fread" [cpp-getline]="C++ std::getline" [go-bufio-scanner]="Go bufio.Scanner"
+                 [py-configparser]="configparser.read" [py-ospath-exists]="os.path.exists" [perl-readdir]="Perl readdir"
+                 [py-oswalk]="os.walk" [py-glob]="glob.glob" )
+  for c in glibc-stdio cpp-getline go-bufio-scanner py-configparser py-ospath-exists perl-readdir py-oswalk py-glob; do
+    if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has integritysetup && has mkfs.ext4 && has debugfs && has "${TOOL[$c]}"; }; then
+      run_step "C3  ${API[$c]} on a real dm-integrity EIO" "c3-$c.log" -- python3 "$CLAIMS/c3-fail-open/survey.py" "$c"
     else
-      skip_step "$label" "needs $need"
+      skip_step "C3  ${API[$c]} on a real dm-integrity EIO" "$SUDO_REASON, e2fsprogs and ${TOOL[$c]}"
     fi
+  done
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has integritysetup && has mkfs.ext4 && python3 -c "import venv" >/dev/null 2>&1; }; then
+    run_step "C3  supervisord on a real dm-integrity EIO" c3-supervisord.log -- python3 "$CLAIMS/c3-fail-open/supervisord.py"
+  else
+    skip_step "C3  supervisord on a real dm-integrity EIO" "$SUDO_REASON and python3 venv/pip"
+  fi
+  if [ "$LIST" != 1 ] && guest_up; then
+    run_step "C3  pam_listfile on a real dm-integrity EIO, in the guest" c3-pam.log -- bash "$CLAIMS/c3-fail-open/pam.sh"
+  else
+    info_step "C3  pam_listfile in the guest" "$GUEST_NEEDED"
+  fi
+}
+
+guest_up() { bash "$COMMON/run.sh" ssh true >/dev/null 2>&1; }
+guest_booting() {
+  local pid
+  read -r pid 2>/dev/null <"${GUEST_HOME:-$COMMON}/build/vm/guest.pid" && [ -n "$pid" ] && [ -d "/proc/$pid" ] && return 0
+  pgrep -f "qemu-system-x86_64.*hostfwd=tcp:[0-9.]*:${QEMU_SSH_PORT:-2222}-:22" >/dev/null
+}
+wait_guest() {
+  local i
+  for i in $(seq 1 60); do
+    guest_up && return 0
+    guest_booting || return 0
+    sleep 2
   done
 }
 
 item_case1() {
-  info_step "Case 1  standalone SSH authorized_keys injection" "src/casestudies/1-standalone-ssh" \
-    "needs a Linux guest VM (boot via src/common/run.sh guest); contains run.sh, setup-int.sh"
+  local label="Case 1  authorized_keys injection (bypass=$FI_PRIMITIVE)"
+  if [ "$LIST" != 1 ] && guest_up; then
+    run_step "$label" case1-ssh.log -- bash "$CASES/1-standalone-ssh/run.sh"
+  else
+    info_step "Case 1  authorized_keys injection" "$GUEST_NEEDED"
+  fi
 }
 
 item_case2() {
-  if have_py numpy && have_py matplotlib; then
-    do_step "Case 2  MNIST model poisoning figure (fig:mnist)" case-mnist.log -- \
-      bash -c "cd '$ROOT/src/casestudies/2-model-poisoning' && python3 plot_mnist.py"
+  local figure="Case 2  poisoning figure (fig:mnist)"
+  local loop="Case 2  poisoning on loop devices (bypass=$FI_PRIMITIVE)"
+  local guest="Case 2  poisoning in the guest (bypass=$FI_PRIMITIVE)"
+  if [ "$LIST" = 1 ] || { has_module numpy && has_module matplotlib; }; then
+    run_step "$figure" case-mnist.log -- bash -c "cd '$CASES/2-model-poisoning' && python3 plot_mnist.py"
   else
-    skip_step "Case 2  MNIST model poisoning figure (fig:mnist)" "needs python3 -m pip install numpy matplotlib"
+    skip_step "$figure" "needs the python3 numpy and matplotlib modules"
+  fi
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has_module numpy && has integritysetup && has cryptsetup \
+        && has filefrag && has mkfs.ext4; }; then
+    run_step "$loop" case2-poison.log -- bash -c "cd '$CASES/2-model-poisoning' && python3 poison-disk.py"
+  else
+    skip_step "$loop" "$SUDO_REASON, cryptsetup, e2fsprogs and numpy"
+  fi
+  if [ "$LIST" != 1 ] && guest_up; then
+    run_step "$guest" case2-guest.log -- bash "$CASES/2-model-poisoning/run.sh"
+  else
+    info_step "Case 2  poisoning in the guest" "$GUEST_NEEDED"
   fi
 }
 
 item_case3() {
-  info_step "Case 3  boot key-recovery" "src/casestudies/3-boot-recovery" \
-    "needs AMD SEV-SNP / Intel TDX / KVM+swtpm; contains the format-patch series + README.md for cczoo-private, cosmian_vm-private, sev-guest-private"
+  info_step "Case 3  boot key recovery" "needs SEV-SNP / TDX / KVM+swtpm (src/casestudies/3-boot-recovery)"
+}
+
+item_case4() {
+  local label="Case 4  admin-flag flip in PostgreSQL + Django"
+  local pgbin="${PGBIN:-/usr/lib/postgresql/18/bin}"
+  if [ "$LIST" = 1 ] || { [ "$SUDO_OK" = 1 ] && has integritysetup && has cryptsetup && has dmsetup && has filefrag \
+        && has fallocate && has rsync && has curl && [ -x "$pgbin/initdb" ] && [ -x "$pgbin/pg_ctl" ] \
+        && python3 -c "import venv" >/dev/null 2>&1; }; then
+    run_step "$label" case4-admin.log -- bash "$CASES/4-db-privilege-escalation/run.sh"
+  else
+    skip_step "$label" \
+      "$SUDO_REASON, cryptsetup, PostgreSQL 18 binaries (PGBIN=/usr/lib/postgresql/18/bin), python3 venv/pip, rsync, curl"
+  fi
 }
 
 [ "$#" -eq 0 ] && { usage; exit 2; }
 
-SEL=()
+SELECTED=()
 for a in "$@"; do
   case "$a" in
-    -h|--help)     usage; exit 0 ;;
-    list|--list)   LIST=1 ;;
-    full|all)      for i in $ALL; do SEL+=("$i"); done ;;
-    d1|d2|d3|i1|i2|i3|c1|c2|c3|case1|case2|case3) SEL+=("$a") ;;
+    -h|--help) usage; exit 0 ;;
+    list|--list) LIST=1 ;;
+    full|all) for i in $ALL; do SELECTED+=("$i"); done ;;
+    d1|d2|d3|i1|i2|i3|c1|c2|c3|case1|case2|case3|case4) SELECTED+=("$a") ;;
     *) echo "unknown item: '$a' (try: ./run.sh -h)" >&2; exit 2 ;;
   esac
 done
-if [ "$LIST" = 1 ] && [ "${#SEL[@]}" -eq 0 ]; then for i in $ALL; do SEL+=("$i"); done; fi
-[ "${#SEL[@]}" -eq 0 ] && { usage; exit 2; }
+case "$FI_PRIMITIVE" in i1|i2|i3) ;; *) echo "FI_PRIMITIVE must be i1, i2 or i3" >&2; exit 2 ;; esac
+export FI_PRIMITIVE
+if [ "$LIST" = 1 ] && [ "${#SELECTED[@]}" -eq 0 ]; then for i in $ALL; do SELECTED+=("$i"); done; fi
+[ "${#SELECTED[@]}" -eq 0 ] && { usage; exit 2; }
 
 mkdir -p "$RESULTS"
 
-ROOT_OK=0
-ROOT_REASON="needs sudo + integritysetup + losetup"
+SUDO_OK=0
+SUDO_REASON="needs sudo"
 needs_root=0
-for it in "${SEL[@]}"; do case "$it" in i2|i3) needs_root=1;; esac; done
+for it in "${SELECTED[@]}"; do case "$it" in d1|d2|d3|i2|i3|c3|case2|case4) needs_root=1 ;; esac; done
 if [ "$needs_root" = 1 ] && [ "$LIST" = 0 ]; then
-  if ! { have integritysetup && have losetup; }; then
-    ROOT_REASON="needs integritysetup + losetup (not installed)"
-  else
-    if sudo -n true 2>/dev/null; then ROOT_OK=1
-    elif [ -t 0 ]; then
-      echo "${DIM}I2/I3 use loop devices and need sudo. Caching credentials...${Z}"
-      sudo -v 2>/dev/null && sudo -n true 2>/dev/null && ROOT_OK=1
-    fi
-    [ "$ROOT_OK" = 0 ] && ROOT_REASON="no sudo (run as a user with sudo)"
+  if ! has integritysetup; then
+    SUDO_REASON="needs integritysetup + losetup (cryptsetup-bin)"
+  elif sudo -n true 2>/dev/null; then
+    SUDO_OK=1
+  elif [ -t 0 ]; then
+    echo "These steps use loop devices and need sudo. Caching credentials..."
+    sudo -v 2>/dev/null && sudo -n true 2>/dev/null && SUDO_OK=1
   fi
+  [ "$SUDO_OK" = 0 ] && SUDO_REASON="no passwordless sudo"
 fi
 
-echo "${B}Rest in Peace -- reproduction${Z}"
-echo "${DIM}repo: $ROOT${Z}"
-[ "$LIST" = 1 ] && echo "${DIM}mode: list (nothing is executed)${Z}"
+[ "$LIST" = 0 ] && echo "Rest in Peace -- reproduction"
+[ "$LIST" = 0 ] && wait_guest
 
-for it in "${SEL[@]}"; do "item_$it"; done
+for it in "${SELECTED[@]}"; do "item_$it"; done
 
 echo
-echo "${B}================ summary ================${Z}"
+echo "================ summary ================"
 pass=0 fail=0 skip=0 info=0 plan=0
-for i in "${!L[@]}"; do
-  case "${S[$i]}" in
-    PASS) c="$G" pass=$((pass+1));;
-    FAIL) c="$R" fail=$((fail+1));;
-    SKIP) c="$Y" skip=$((skip+1));;
-    INFO) c="$C" info=$((info+1));;
-    PLAN) c="$DIM" plan=$((plan+1));;
+for i in "${!LABELS[@]}"; do
+  case "${STATUSES[$i]}" in
+    PASS) pass=$((pass + 1)) ;;
+    FAIL) fail=$((fail + 1)); printf '  FAIL  %s\n' "${LABELS[$i]}" ;;
+    SKIP) skip=$((skip + 1)); printf '  SKIP  %s  (%s)\n' "${LABELS[$i]}" "${NOTES[$i]}" ;;
+    INFO) info=$((info + 1)); printf '  INFO  %s  (%s)\n' "${LABELS[$i]}" "${NOTES[$i]}" ;;
+    PLAN) plan=$((plan + 1)) ;;
   esac
-  note=""; [ -n "${N[$i]}" ] && note="  ${DIM}${N[$i]}${Z}"
-  printf '  %s%-4s%s %s%s\n' "$c" "${S[$i]}" "$Z" "${L[$i]}" "$note"
 done
-echo "${B}----------------------------------------${Z}"
+echo "----------------------------------------"
 if [ "$LIST" = 1 ]; then
-  echo "  ${plan} runnable, ${info} info-only. Drop 'list' to run."
+  echo "  $plan runnable, $info info-only. Drop 'list' to run."
   exit 0
 fi
-echo "  ${G}${pass} passed${Z}, ${R}${fail} failed${Z}, ${Y}${skip} skipped${Z}, ${C}${info} info${Z}   (logs in results/)"
+echo "  $pass passed, $fail failed, $skip skipped, $info info   (logs in results/)"
 exit "$fail"

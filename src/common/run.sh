@@ -4,138 +4,66 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 
-_ensure_kvm_group() {
-    [[ -e /dev/kvm ]] || return 0
-    [[ -r /dev/kvm && -w /dev/kvm ]] && return 0
+ensure_kvm_group() {
+    [ -e /dev/kvm ] || return 0
+    { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } && return 0
     id -nG | tr ' ' '\n' | grep -qx kvm && return 0
-    local me members
-    me="$(id -un)"
-    members=",$(getent group kvm 2>/dev/null | cut -d: -f4),"
-    if [[ "$members" == *",${me},"* ]]; then
-        info "Re-execing under 'sg kvm' (kvm group on disk but not in session)"
-        exec sg kvm -c "$(printf '%q ' "$0" "$@")"
-    fi
-    die "User '${me}' is not in the 'kvm' group. Run: sudo usermod -aG kvm \$USER && newgrp kvm"
+    case ",$(getent group kvm | cut -d: -f4)," in
+        *",$(id -un),"*) exec sg kvm -c "$(printf '%q ' "$0" "$@")" ;;
+    esac
+    die "user '$(id -un)' is not in the kvm group: sudo usermod -aG kvm \$USER"
 }
 
 do_guest() {
-    _ensure_kvm_group "guest" "$@"
-    info "=== Launching guest ==="
-
+    ensure_kvm_group "$@"
     require_cmd "$QEMU_BIN"
-    require_file "$ROOTFS_IMG" "rootfs (run: tools/build.sh rootfs)"
-    local bzimage="${KERNEL_BUILD_DIR}/arch/x86/boot/bzImage"
-    require_file "$bzimage" "kernel bzImage (run: tools/build.sh kernel)"
-
-    local scratch_args=()
-    if [[ -f "$SCRATCH_IMG" ]]; then
-        scratch_args=(
-            -drive "file=${SCRATCH_IMG},if=virtio,format=raw,cache=none"
-        )
-        info "Scratch: ${SCRATCH_IMG} as /dev/vdb (${SCRATCH_SIZE} raw)"
-    else
-        warn "No scratch disk at ${SCRATCH_IMG}; /dev/vdb will be absent. Run: ./build.sh scratch"
-    fi
-
-    local args=(
-        -enable-kvm
-        -cpu    "$QEMU_CPU"
-        -m      "$QEMU_MEM"
-        -smp    "$QEMU_CPUS"
-        -no-reboot
-        -nographic
-        -serial mon:stdio
-        -netdev "user,id=net0,hostfwd=tcp::${QEMU_SSH_PORT}-:22"
-        -device "virtio-net-pci,netdev=net0"
-        -drive  "file=${ROOTFS_IMG},if=virtio,format=qcow2,snapshot=on"
-        ${scratch_args[@]+"${scratch_args[@]}"}
-        -kernel "$bzimage"
-        -append "root=/dev/vda4 console=ttyS0 rw"
-    )
-
-    info "SSH: ssh -p ${QEMU_SSH_PORT} root@localhost    Exit: Ctrl-A X"
-    exec "$QEMU_BIN" "${args[@]}"
+    require_file "$ROOTFS_IMG"
+    require_file "$KERNEL_BUILD_DIR/arch/x86/boot/bzImage"
+    require_file "$SCRATCH_IMG"
+    echo $$ > "$GUEST_PID"
+    exec "$QEMU_BIN" -enable-kvm -cpu "$QEMU_CPU" -m "$QEMU_MEM" -smp "$QEMU_CPUS" -no-reboot -nographic \
+        -serial mon:stdio -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${QEMU_SSH_PORT}-:22" -device virtio-net-pci,netdev=net0 \
+        -drive "file=${ROOTFS_IMG},if=virtio,format=qcow2,snapshot=on" \
+        -drive "file=${SCRATCH_IMG},if=virtio,format=raw,cache=none" \
+        -kernel "$KERNEL_BUILD_DIR/arch/x86/boot/bzImage" -append "root=/dev/vda4 console=ttyS0 rw"
 }
 
 do_guest_stop() {
     local pids
-    pids=$(pgrep -f "qemu-system-x86_64.*hostfwd=tcp::${QEMU_SSH_PORT}" 2>/dev/null || true)
-    [[ -n "$pids" ]] || { warn "No running guest on port ${QEMU_SSH_PORT}"; return 0; }
-
-    info "Sending SIGTERM to ${pids}"
+    rm -f "$GUEST_PID"
+    pids="$(pgrep -f "qemu-system-x86_64.*hostfwd=tcp:[0-9.]*:${QEMU_SSH_PORT}-:22" || true)"
+    [ -n "$pids" ] || { echo "no guest on port $QEMU_SSH_PORT"; return 0; }
     kill $pids 2>/dev/null || true
     sleep 2
-    if kill -0 $pids 2>/dev/null; then
-        warn "SIGTERM insufficient; sending SIGKILL"
-        kill -9 $pids 2>/dev/null || true
-    fi
-    info "Guest stopped."
+    kill -9 $pids 2>/dev/null || true
+    info "guest stopped"
 }
 
-_ssh_opts=(
-    -o StrictHostKeyChecking=no
-    -o UserKnownHostsFile=/dev/null
-    -o LogLevel=ERROR
-)
-
-do_ssh() {
-    exec ssh -p "$QEMU_SSH_PORT" "${_ssh_opts[@]}" root@localhost "$@"
-}
-
-do_scp() {
-    [[ $# -ge 2 ]] || die "scp: need at least one source and one destination"
-    local args=()
-    local a
-    for a in "$@"; do
-        case "$a" in
-            guest:*) args+=("root@localhost:${a#guest:}") ;;
-            *)       args+=("$a") ;;
-        esac
-    done
-    exec scp -P "$QEMU_SSH_PORT" "${_ssh_opts[@]}" "${args[@]}"
-}
-
-_guest_reachable() {
-    ssh -p "$QEMU_SSH_PORT" "${_ssh_opts[@]}" -o ConnectTimeout=3 root@localhost true 2>/dev/null
-}
-
-do_reset() {
-    [[ -n "${NO_RESET:-}" ]] && { info "NO_RESET set — leaving the scratch volume as-is"; return 0; }
-    _guest_reachable || die "guest not reachable on ssh port ${QEMU_SSH_PORT} — start it: $0 guest"
-    info "resetting the scratch data disk in the guest (clean slate for the next case)"
-    ssh -p "$QEMU_SSH_PORT" "${_ssh_opts[@]}" root@localhost '
-        umount /mnt/fi 2>/dev/null
-        for d in fi_crypt fi_int; do
-            [ -b /dev/mapper/$d ] && { cryptsetup close $d 2>/dev/null \
-                || integritysetup close $d 2>/dev/null || dmsetup remove -f $d 2>/dev/null; }
-        done
-        dd if=/dev/zero of=/dev/vdb bs=1M count=96 conv=fsync status=none 2>/dev/null
-        blockdev --flushbufs /dev/vdb 2>/dev/null; true
-    ' >/dev/null 2>&1 || warn "scratch reset reported warnings (continuing)"
-    info "scratch reset — /dev/vdb is blank"
-}
-
-usage() {
-    cat >&2 <<EOF
-Usage: $0 {guest|guest-stop|ssh|scp|reset}
-
-  guest           Direct-kernel-boot the bzImage with the rootfs qcow2 under
-                  QEMU/KVM (rootfs is snapshot=on, so the guest stays pristine).
-  guest-stop      Kill a running guest identified by SSH forward port ${QEMU_SSH_PORT}.
-  ssh [cmd...]    SSH into the running guest as root.
-  scp <src> <dst> Copy files to/from the guest. Use 'guest:' as the guest side,
-                  e.g. run.sh scp ./payload guest:/tmp/
-  reset           Wipe the scratch data disk (/dev/vdb) in the running guest so
-                  the next case formats a fresh stack. Skip with NO_RESET=1.
-EOF
-    exit 1
-}
+SSH_DIR="/tmp/rip-ssh-$(id -u)"
+mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
+SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=15
+    -o ControlMaster=auto -o "ControlPath=$SSH_DIR/%C" -o ControlPersist=60)
 
 case "${1:-}" in
-    guest)      shift; do_guest "$@" ;;
-    guest-stop) do_guest_stop        ;;
-    ssh)        shift; do_ssh "$@"   ;;
-    scp)        shift; do_scp "$@"   ;;
-    reset)      do_reset             ;;
-    *)          usage                ;;
+    guest)
+        shift
+        do_guest "$@"
+        ;;
+    guest-stop)
+        do_guest_stop
+        ;;
+    ssh)
+        shift
+        exec ssh -p "$QEMU_SSH_PORT" "${SSH_OPTS[@]}" root@localhost "$@"
+        ;;
+    scp)
+        shift
+        args=()
+        for a in "$@"; do args+=("${a/#guest:/root@localhost:}"); done
+        exec scp -P "$QEMU_SSH_PORT" "${SSH_OPTS[@]}" "${args[@]}"
+        ;;
+    *)
+        echo "usage: $0 {guest|guest-stop|ssh|scp}" >&2
+        exit 1
+        ;;
 esac

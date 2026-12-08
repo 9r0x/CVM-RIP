@@ -1,0 +1,103 @@
+From 45f8bff36d3ee7e3e85efb7afe2e078d776c5053 Mon Sep 17 00:00:00 2001
+From: rip <rip@localhost>
+Date: Tue, 8 Dec 2026 15:15:53 +0000
+Subject: [PATCH] NPFSM: dm_integrity_rw_tag on a page of its own; uncached tag
+ compares
+
+---
+ drivers/md/dm-integrity.c         | 38 +++++++++++++++++++++++++++++--
+ include/asm-generic/vmlinux.lds.h |  7 +++++-
+ 2 files changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/md/dm-integrity.c b/drivers/md/dm-integrity.c
+index 1b9a45ed0..9664cca60 100644
+--- a/drivers/md/dm-integrity.c
++++ b/drivers/md/dm-integrity.c
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/compiler.h>
+ #include <linux/module.h>
++#include <linux/unaligned.h>
+ #include <linux/device-mapper.h>
+ #include <linux/dm-io.h>
+ #include <linux/vmalloc.h>
+@@ -1408,11 +1409,42 @@ static bool find_newer_committed_node(struct dm_integrity_c *ic, struct journal_
+ #define TAG_WRITE	1
+ #define TAG_CMP		2
+ 
+-static int dm_integrity_rw_tag(struct dm_integrity_c *ic, unsigned char *tag, sector_t *metadata_block,
++#define NPFSM_TAGCMP_PAGE	__section(".text..npfsm_tagcmp") __aligned(PAGE_SIZE)
++
++#define NPFSM_MEMCMP_PAGE	__section(".text..npfsm_memcmp") __aligned(PAGE_SIZE)
++
++int NPFSM_MEMCMP_PAGE npfsm_memcmp(const void *cs, const void *ct, size_t count);
++__attribute__((__noinline__, __noipa__)) int npfsm_memcmp(const void *cs, const void *ct, size_t count)
++{
++	const unsigned char *su1, *su2;
++	int res = 0;
++
++	if (count >= sizeof(unsigned long)) {
++		const unsigned long *u1 = cs;
++		const unsigned long *u2 = ct;
++		do {
++			if (get_unaligned(u1) != get_unaligned(u2))
++				break;
++			u1++;
++			u2++;
++			count -= sizeof(unsigned long);
++		} while (count >= sizeof(unsigned long));
++		cs = u1;
++		ct = u2;
++	}
++	for (su1 = cs, su2 = ct; 0 < count; ++su1, ++su2, count--)
++		if ((res = *su1 - *su2) != 0)
++			break;
++	return res;
++}
++
++static int NPFSM_TAGCMP_PAGE
++dm_integrity_rw_tag(struct dm_integrity_c *ic, unsigned char *tag, sector_t *metadata_block,
+ 			       unsigned int *metadata_offset, unsigned int total_size, int op)
+ {
+ 	unsigned int hash_offset = 0;
+ 	unsigned char mismatch_hash = 0;
++
+ 	unsigned char mismatch_filler = !ic->discard;
+ 
+ 	do {
+@@ -1425,6 +1457,8 @@ static int dm_integrity_rw_tag(struct dm_integrity_c *ic, unsigned char *tag, se
+ 		if (unlikely(r))
+ 			return r;
+ 
++		if (op == TAG_CMP)
++			dm_bufio_forget_buffers(ic->bufio, *metadata_block, 1);
+ 		data = dm_bufio_read(ic->bufio, *metadata_block, &b);
+ 		if (IS_ERR(data))
+ 			return PTR_ERR(data);
+@@ -1457,7 +1491,7 @@ static int dm_integrity_rw_tag(struct dm_integrity_c *ic, unsigned char *tag, se
+ 				int npfsm_cmp;
+ 
+ 				local_irq_save(npfsm_flags);
+-				npfsm_cmp = memcmp(dp, tag, to_copy);
++				npfsm_cmp = npfsm_memcmp(dp, tag, to_copy);
+ 				local_irq_restore(npfsm_flags);
+ 				if (unlikely(npfsm_cmp))
+ 					if (unlikely(!ic->discard) ||
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index 6640e06ef..95e7b8cf3 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -598,7 +598,12 @@ defined(CONFIG_AUTOFDO_CLANG) || defined(CONFIG_PROPELLER_CLANG)
+ 		TEXT_HOT						\
+ 		*(TEXT_MAIN .text.fixup)				\
+ 		NOINSTR_TEXT						\
+-		*(.ref.text)
++		*(.ref.text)							\
++	. = ALIGN(1 << 21);						\
++	*(.text..npfsm_tagcmp)						\
++	. = ALIGN(1 << 21);						\
++	*(.text..npfsm_memcmp)						\
++	. = ALIGN(PAGE_SIZE);
+ 
+ /* sched.text is aling to function alignment to secure we have same
+  * address even at second ld pass when generating System.map */

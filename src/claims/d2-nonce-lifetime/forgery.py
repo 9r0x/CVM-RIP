@@ -1,53 +1,81 @@
 #!/usr/bin/env python3
-"""
-D2 — shared-key GCM nonce reuse → keyless break.
-
-Models the #3 condition: one master/volume key reused across volumes/sectors, so
-the per-sector random nonces are drawn from ONE key's pool. The moment two sectors
-draw the same 96-bit nonce (union birthday), an attacker who knows what an
-off-the-shelf rootfs looks like recovers the secret sector AND can forge tags —
-without the key.
-
-Usage: attack.py <volume-key-file> <known-rootfs-block-file>
-Uses the volume's REAL AES-256 key (dumped via cryptsetup luksDump). The nonce
-reuse itself is the modeled event; everything after it is a real attack.
-"""
-import sys, os
-from gcmtool import two_time_pad, forbidden_recover_H, ghash
+import os
+import sys
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-key = open(sys.argv[1], "rb").read()
-g = AESGCM(key)
-print(f"[*] using the volume's REAL AES-{len(key)*8}-GCM key ({len(key)} bytes)")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "common"))
+import lab
 
-P1 = (open(sys.argv[2], "rb").read(4096) + b"\x00" * 4096)[:4096]
-P2 = (b"-----BEGIN OPENSSH PRIVATE KEY-----\n"
-      b"b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAA-VICTIM-SECRET-KEY-MATERIAL\n"
-      b"-----END OPENSSH PRIVATE KEY-----\n" + b"\x00" * 4096)[:4096]
+R = 0xE1 << 120
 
-nonce = os.urandom(12)
-C1 = g.encrypt(nonce, P1, None)[:-16]
-C2 = g.encrypt(nonce, P2, None)[:-16]
-print(f"[*] two sectors written under the SAME (key, nonce={nonce.hex()})")
 
-rec = two_time_pad(C1, P1, C2)
-conf_ok = rec == P2
-print(f"[*] keyless recovery of the secret sector (knowing only the stock block):")
-print(f"      {rec.rstrip(chr(0).encode())[:64]!r} ...")
-print(f"    CONFIDENTIALITY BREAK: {'PASS' if conf_ok else 'FAIL'}")
+def as_int(block):
+    return int.from_bytes(block, "big")
 
-m1, m2 = os.urandom(16), os.urandom(16)
-e1, e2 = g.encrypt(nonce, m1, None), g.encrypt(nonce, m2, None)
-H = forbidden_recover_H(e1[:-16], e1[-16:], e2[:-16], e2[-16:])
-ekj0 = bytes(a ^ b for a, b in zip(e1[-16:], ghash(H, b"", e1[:-16])))
-forged_ct = b"ATTACKER-OWNS-IT"
-forged_tag = bytes(a ^ b for a, b in zip(ghash(H, b"", forged_ct), ekj0))
-try:
-    g.decrypt(nonce, forged_ct + forged_tag, None)
-    forge_ok = True
-except Exception:
-    forge_ok = False
-print(f"[*] keyless GHASH-key (H) recovery from two same-nonce tags, then forge a tag")
-print(f"    INTEGRITY FORGERY: {'PASS (forged tag accepted by AES-GCM verify)' if forge_ok else 'FAIL'}")
 
-sys.exit(0 if (conf_ok and forge_ok) else 1)
+def gf_mul(x, y):
+    z, v = 0, y
+    for i in range(128):
+        if (x >> (127 - i)) & 1:
+            z ^= v
+        lsb = v & 1
+        v >>= 1
+        if lsb:
+            v ^= R
+    return z
+
+
+def gf_pow(x, n):
+    r = 1 << 127
+    while n:
+        if n & 1:
+            r = gf_mul(r, x)
+        x = gf_mul(x, x)
+        n >>= 1
+    return r
+
+
+def ghash(H, ct):
+    X = 0
+    data = ct + b"\0" * (-len(ct) % 16) + (len(ct) * 8).to_bytes(16, "big")
+    for i in range(0, len(data), 16):
+        X = gf_mul(X ^ as_int(data[i:i + 16]), as_int(H))
+    return X.to_bytes(16, "big")
+
+
+def recover_h(c1, t1, c2, t2):
+    h2 = gf_mul(as_int(t1) ^ as_int(t2), gf_pow(as_int(c1) ^ as_int(c2), (1 << 128) - 2))
+    return gf_pow(h2, 1 << 127).to_bytes(16, "big")
+
+
+def xor(a, b):
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def main():
+    g = AESGCM(open(sys.argv[1], "rb").read())
+    known = (open(sys.argv[2], "rb").read(4096) + b"\0" * 4096)[:4096]
+    secret = (b"-----BEGIN OPENSSH PRIVATE KEY-----\nVICTIM-SECRET-KEY-MATERIAL\n-----END OPENSSH PRIVATE KEY-----\n"
+              + b"\0" * 4096)[:4096]
+    nonce = os.urandom(12)
+    c1, c2 = g.encrypt(nonce, known, None)[:-16], g.encrypt(nonce, secret, None)[:-16]
+    recovered = xor(xor(c1, c2), known)
+    print("d2: two sectors under one key and nonce: the secret sector is recovered without the key: %s"
+          % lab.yes_no(recovered == secret))
+    e1, e2 = g.encrypt(nonce, os.urandom(16), None), g.encrypt(nonce, os.urandom(16), None)
+    H = recover_h(e1[:-16], e1[-16:], e2[:-16], e2[-16:])
+    mask = xor(e1[-16:], ghash(H, e1[:-16]))
+    forged = b"FORGED-SECTOR"
+    try:
+        g.decrypt(nonce, forged + xor(ghash(H, forged), mask), None)
+        accepted = True
+    except InvalidTag:
+        accepted = False
+    print("d2: GHASH key recovered from the two tags; a forged tag for a new sector is accepted: %s"
+          % lab.yes_no(accepted))
+    return recovered == secret and accepted
+
+
+if __name__ == "__main__":
+    sys.exit(0 if main() else 1)

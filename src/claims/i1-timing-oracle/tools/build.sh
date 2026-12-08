@@ -9,9 +9,11 @@ kc_module()  { sed -i "/^CONFIG_$2=/d; /^# CONFIG_$2 is not set/d" "$1"; echo "C
 kc_disable() { sed -i "/^CONFIG_$2=/d; /^# CONFIG_$2 is not set/d" "$1"; echo "# CONFIG_$2 is not set" >> "$1"; }
 kc_str()     { sed -i "/^CONFIG_$2=/d" "$1"; echo "CONFIG_$2=\"$3\"" >> "$1"; }
 
+ensure_tree() { [[ -f "$1/Makefile" ]] || "$SCRIPT_DIR/fetch-kernels.sh" "$2"; }
+
 build_host() {
     info "=== Building host kernel ==="
-    require_dir "$HOST_KERNEL_DIR" "host-kernel submodule"
+    ensure_tree "$HOST_KERNEL_DIR" host
     mkdir -p "$HOST_BUILD_DIR"
 
     local cfg="${HOST_BUILD_DIR}/.config"
@@ -53,7 +55,7 @@ build_host() {
 
 build_guest() {
     info "=== Building guest kernel ==="
-    require_dir "$GUEST_KERNEL_DIR" "guest-kernel submodule"
+    ensure_tree "$GUEST_KERNEL_DIR" guest
     mkdir -p "$GUEST_BUILD_DIR"
 
     local cfg="${GUEST_BUILD_DIR}/.config"
@@ -79,7 +81,18 @@ build_guest() {
     kc_enable "$cfg" SERIAL_8250_CONSOLE
     kc_enable "$cfg" EXT4_FS
     kc_enable "$cfg" TMPFS
+    kc_enable "$cfg" BLK_DEV_DM
     kc_enable "$cfg" DM_INTEGRITY
+    kc_enable "$cfg" CRYPTO
+    kc_enable "$cfg" CRYPTO_AES
+    kc_enable "$cfg" CRYPTO_XTS
+    kc_enable "$cfg" CRYPTO_HMAC
+    kc_enable "$cfg" CRYPTO_SHA256
+    kc_enable "$cfg" CRYPTO_SHA512
+    kc_enable "$cfg" CRYPTO_USER_API_SKCIPHER
+    kc_enable "$cfg" CRYPTO_USER_API_AEAD
+    kc_enable "$cfg" CRYPTO_USER_API_HASH
+    kc_module "$cfg" DM_CRYPT
 
     make -C "$GUEST_KERNEL_DIR" O="$GUEST_BUILD_DIR" olddefconfig
     make -C "$GUEST_KERNEL_DIR" O="$GUEST_BUILD_DIR" -j"$NPROC" bzImage modules
@@ -132,9 +145,16 @@ _install_guest_kernel_to_rootfs() {
 
 build_module() {
     info "=== Building npfsm module ==="
-    require_dir "$HOST_KERNEL_DIR" "host-kernel submodule"
-    require_dir "$HOST_BUILD_DIR"  "host build dir (run: $0 host first)"
-    make -C "$HOST_KERNEL_DIR" O="$HOST_BUILD_DIR" M="$MODULE_DIR" modules
+    ensure_tree "$HOST_KERNEL_DIR" host
+    local installed="/lib/modules/$(uname -r)/build"
+    if [[ ! -f "$HOST_BUILD_DIR/Module.symvers" ]] && sudo grep -q '^CONFIG_NPFSM=y' "$installed/.config" 2>/dev/null; then
+        info "no ${HOST_BUILD_DIR}; building against the running kernel ${installed}"
+        sudo make -C "$installed" M="$MODULE_DIR" modules
+        sudo chown -R "$(id -u):$(id -g)" "$MODULE_DIR"
+    else
+        require_dir "$HOST_BUILD_DIR" "host build dir (run: $0 host first)"
+        make -C "$HOST_KERNEL_DIR" O="$HOST_BUILD_DIR" M="$MODULE_DIR" modules
+    fi
     info "Done. npfsm.ko: ${MODULE_DIR}/npfsm.ko"
 }
 
@@ -159,7 +179,11 @@ build_rootfs() {
 
     info "Growing rootfs to ${rootfs_size}"
     qemu-img create -f qcow2 "$ROOTFS_IMG" "$rootfs_size" >/dev/null
-    sudo virt-resize --quiet --expand /dev/sda1 "$src_img" "$ROOTFS_IMG"
+    local root_part
+    root_part="$(sudo virt-filesystems --partitions --long --csv -a "$src_img" \
+        | awk -F, 'NR>1 { print $1, $4+0 }' | sort -k2 -n -r | awk 'NR==1 { print $1 }')"
+    [[ -n "$root_part" ]] || die "could not detect the root partition in $src_img"
+    sudo virt-resize --quiet --expand "$root_part" "$src_img" "$ROOTFS_IMG"
     rm -f "$src_img"
 
     local netplan_yaml='network:
@@ -181,7 +205,7 @@ build_rootfs() {
         --write "/etc/netplan/00-eth.yaml:${netplan_yaml}"
         --run-command "chmod 600 /etc/netplan/00-eth.yaml"
         --run-command "systemctl mask systemd-networkd-wait-online.service"
-        --install "openssh-server,build-essential,kmod,cryptsetup-initramfs"
+        --install "openssh-server,build-essential,kmod,cryptsetup-initramfs,cryptsetup-bin,python3-numpy,sshpass"
     )
     local pubkey; pubkey="$(find ~/.ssh -maxdepth 1 -name '*.pub' -print -quit 2>/dev/null || true)"
     [[ -n "$pubkey" ]] && vc_args+=(--ssh-inject "root:file:${pubkey}")

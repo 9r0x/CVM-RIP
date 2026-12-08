@@ -56,8 +56,6 @@ sev_rule=/etc/udev/rules.d/71-sev.rules
 if [[ ! -f "$sev_rule" ]]; then
     info "Installing udev rule ${sev_rule} (group=kvm mode=0660 for /dev/sev)"
     cat > "$sev_rule" <<'EOF'
-# SEV-SNP requires QEMU to open /dev/sev. Match /dev/kvm's group/mode so any
-# user in the kvm group can launch confidential guests.
 KERNEL=="sev", GROUP="kvm", MODE="0660"
 EOF
     udevadm control --reload-rules
@@ -90,6 +88,7 @@ if [[ -d "${PROJECT_ROOT}/.git" ]]; then
     info "Initializing submodules"
     git -C "$PROJECT_ROOT" submodule update --init --recursive
 fi
+sudo -u "${SUDO_USER:-root}" "$PROJECT_ROOT/tools/fetch-kernels.sh" all
 
 info "=== Setup complete ==="
 info "Next steps:"

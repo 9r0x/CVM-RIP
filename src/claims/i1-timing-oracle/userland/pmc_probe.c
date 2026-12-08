@@ -1,5 +1,6 @@
 #include "npfsm.h"
 
+#include <errno.h>
 #include <getopt.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -22,6 +23,8 @@ int main(int argc, char **argv)
 	int64_t expected_ord = -1;
 	int do_release = 0;
 	int match_clean = 0;
+	int a_first = 0;
+	int entry_np = 1;
 
 	static const struct option opts[] = {
 		{"pid", 1, 0, 'p'},   {"alpha", 1, 0, 'a'}, {"beta", 1, 0, 'b'},
@@ -31,6 +34,7 @@ int main(int argc, char **argv)
 		{"clean-max", 1, 0, 'M'},
 		{"expected-ord", 1, 0, 'O'}, {"release", 0, 0, 'r'},
 		{"match-clean", 0, 0, 'c'},
+		{"a-first", 0, 0, 'A'}, {"no-entry-np", 0, 0, 'N'},
 		{"quiet", 0, 0, 'q'}, {0, 0, 0, 0}
 	};
 	int c;
@@ -49,14 +53,16 @@ int main(int argc, char **argv)
 		case 'O': expected_ord = strtoll(optarg, NULL, 0); break;
 		case 'r': do_release = 1; break;
 		case 'c': match_clean = 1; break;
+		case 'A': a_first = 1; break;
+		case 'N': entry_np = 0; break;
 		case 'q': quiet = 1; break;
 		default: return 2;
 		}
 	}
-	if (!pid || !alpha || !beta || !r_count || !entry_count) {
+	if (!pid || !alpha || !beta || !r_count || (!entry_count && entry_np)) {
 		fprintf(stderr, "usage: pmc_probe --pid P --alpha A --beta B --r-base RB "
 				"--r-count RC --entry-base EB --entry-count EC "
-				"[--expected-ord N [--release] [--match-clean]] "
+				"[--expected-ord N [--release] [--match-clean]] [--a-first] [--no-entry-np] "
 				"[--clean-max N] [--max-events N] [--quiet]\n");
 		return 2;
 	}
@@ -76,11 +82,18 @@ int main(int argc, char **argv)
 		.watchdog_ms = watchdog_ms, .pmc_enable = 1, .flags = 0,
 		.alpha_gfn = alpha, .beta_gfn = beta,
 	};
-	int rc = npfsm_arm(fd, &arm);
+	int rc;
+	int tries;
+	for (tries = 0; tries < 40; tries++) {
+		rc = npfsm_arm(fd, &arm);
+		if (rc != -ESRCH)
+			break;
+		usleep(50000);
+	}
 	if (rc) { fprintf(stderr, "arm: %d\n", rc); npfsm_close(fd); return 1; }
 
 	struct npfsm_perm np_set[2 + 16];
-	uint32_t nE = entry_count > 16 ? 16 : entry_count;
+	uint32_t nE = entry_np ? (entry_count > 16 ? 16 : entry_count) : 0;
 	uint32_t nset = 0;
 	np_set[nset].gfn = alpha; np_set[nset].mask = NPFSM_PERM_NP; np_set[nset++].__pad = 0;
 	np_set[nset].gfn = beta;  np_set[nset].mask = NPFSM_PERM_NP; np_set[nset++].__pad = 0;
@@ -96,7 +109,7 @@ int main(int argc, char **argv)
 	       pid, alpha, beta, entry_base, nE);
 	fflush(stdout);
 
-	int measuring = 0, hop_clean = 0, matched = 0;
+	int measuring = 0, hop_clean = 0, matched = 0, prev_was_alpha = 0;
 	uint64_t n_events = 0, n_hops = 0, n_clean = 0, n_dirty = 0;
 	uint64_t cmin = UINT64_MAX, cmax = 0, csum = 0;
 	uint64_t dmin = UINT64_MAX, dmax = 0, dsum = 0;
@@ -123,9 +136,13 @@ int main(int argc, char **argv)
 		uint64_t close_pmc = 0;
 
 		if (g == beta) {
-			cmd.pmc_op = NPFSM_PMC_RESET | NPFSM_PMC_START;
-			measuring = 1;
-			hop_clean = 1;
+			if (!a_first || prev_was_alpha) {
+				cmd.pmc_op = NPFSM_PMC_RESET | NPFSM_PMC_START;
+				measuring = 1;
+				hop_clean = 1;
+			} else {
+				measuring = 0;
+			}
 		} else if (g == alpha) {
 			if (measuring) {
 				close_pmc = ev.pmc_count;
@@ -136,6 +153,7 @@ int main(int argc, char **argv)
 			if (measuring)
 				hop_clean = 0;
 		}
+		prev_was_alpha = (g == alpha);
 
 		if (do_close) {
 			uint64_t p = close_pmc;

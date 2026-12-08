@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 
 import argparse
 import ctypes
@@ -69,7 +68,6 @@ class Event:
 
 
 class Npfsm:
-    """Thin wrapper over /dev/npfsm."""
 
     def __init__(self, path="/dev/npfsm"):
         self.fd = os.open(path, os.O_RDWR)
@@ -90,7 +88,7 @@ class Npfsm:
         fcntl.ioctl(self.fd, NPFSM_IOC_DISARM)
 
     def _perm_array(self, perms):
-        """perms: list of (gfn, mask). Returns (ctypes buffer, ptr, n)."""
+
         n = len(perms)
         if n == 0:
             return None, 0, 0
@@ -99,17 +97,14 @@ class Npfsm:
         return buf, ctypes.addressof(buf), n
 
     def set_perm(self, perms):
-        """Apply [(gfn, mask)] NP edits; returns #SPTEs the kernel changed.
-        NP-ing a contiguous range is a page-size tell: changed ~= count => 4K
-        leaves; changed << count => large (2M/1G) leaves zapped wholesale."""
+
         buf, ptr, n = self._perm_array(perms)
         body = bytearray(struct.pack(BATCH_FMT, n, 0, ptr))
         return fcntl.ioctl(self.fd, NPFSM_IOC_SET_PERM, body, True)
 
     def command(self, vcpu, *, action=ACT_RESUME, pmc_op=0,
                 np_r_except=None, perms=None):
-        """np_r_except: keep_gfn (NP all R except it) or None.
-           perms: extra [(gfn,mask)] applied after the R sweep."""
+
         buf, ptr, n = self._perm_array(perms or [])
         flags = CMD_NP_R_EXCEPT if np_r_except is not None else 0
         keep = np_r_except if np_r_except is not None else 0
@@ -124,10 +119,6 @@ class Npfsm:
 
 
 class Qmp:
-    """Minimal QMP client: releases a guest launched paused (-S) only AFTER NPFSM
-    is armed. Pausing isn't about racing the first instruction — it lets us arm
-    while the R pages are still NP (unmapped at boot), so once released every
-    R-page touch faults and the ord is captured from the start."""
 
     def __init__(self, path):
         self.path = path[5:] if path.startswith("unix:") else path
@@ -135,8 +126,7 @@ class Qmp:
         self._buf = b""
 
     def connect(self, timeout=15.0):
-        """Poll-connect (QEMU creates the socket during init), then negotiate.
-        A received greeting implies machine init is done, i.e. the VM exists."""
+
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -190,7 +180,7 @@ def va_to_gfn(va, phys_base=DEFAULT_PHYS_BASE):
 
 
 def load_symbol(system_map, name):
-    """Return the VA of `name` from a System.map file (its entry address)."""
+
     with open(system_map) as f:
         for line in f:
             parts = line.split()
@@ -226,18 +216,7 @@ class Locator:
         self._rip_warned = False
 
     def _match_at_alpha(self, ev):
-        """match := (RIP == the return-INTO-A address `a_va`).
 
-        A (dm_integrity_rw_tag) calls helpers (e.g. the HMAC/crypto, is_power_of_2)
-        BEFORE it calls B (memcmp), so the tight alpha-beta-alpha hop that contains
-        the memcmp is OPENED not by A's entry but by the return back into A from the
-        call right before memcmp. So we match the opening alpha fault's RIP against
-        that return address (supply it with --a-va), not A's symbol entry.
-
-        RIP is decrypted by the module (NPFSM_ARM_CAPTURE_RIP) at alpha faults and
-        delivered in the event; 0 means unavailable (guest not DEBUG=1) and a_va==0
-        means "don't label" (just record every hop's RIP for discovery).
-        """
         if self.mode != "profile" or not self.a_va:
             return False
         if not ev.rip:
@@ -279,13 +258,7 @@ class Locator:
         return True
 
     def _close_hop(self, ev):
-        """S2 fault on alpha: close the current hop AND re-open the next.
 
-        Both modes evaluate `ord` at the SAME (pre-increment, 0-based) value for
-        this hop, so a profile-recorded ordinal feeds verbatim into match's
-        --expected-ord and points at the same hop (REQUIREMENT.md sec.6). `ord`
-        advances once per tight hop in both modes.
-        """
         if self.mode == "profile":
             self.hops.append({"seq": ev.seq, "ord": self.ord,
                               "rip": self.hop_open_rip, "match": self.hop_match,
@@ -319,13 +292,7 @@ def resolve_gfn(args, which):
 
 
 def parse_range(args, alpha, beta):
-    """R 'arena' GFN range (base, count). Priority:
-      --r base:count            explicit
-      else --system-map         FULL kernel .text [_text,_etext) — the correct
-                                default so the FSM sees every intervening kernel
-                                page (a narrow [alpha,beta] falsely reports tight
-                                hops since code outside it is invisible).
-      else                      [alpha,beta] fallback (warns)."""
+
     if args.r:
         base, sep, count = args.r.partition(":")
         if not sep or not count:
@@ -344,8 +311,7 @@ def parse_range(args, alpha, beta):
 
 
 def _arm(dev, args, r_base, r_count, alpha, beta):
-    """Arm, briefly retrying while the VM is still being created (ESRCH) — the
-    paused (-S) guest's kvm appears shortly after QEMU's machine init."""
+
     for attempt in range(40):
         try:
             dev.arm(args.pid, r_base, r_count, watchdog_ms=args.watchdog_ms,

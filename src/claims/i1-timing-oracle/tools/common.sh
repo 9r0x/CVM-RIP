@@ -3,13 +3,13 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-HOST_KERNEL_DIR="${PROJECT_ROOT}/host-kernel"
-GUEST_KERNEL_DIR="${PROJECT_ROOT}/guest-kernel"
+HOST_KERNEL_DIR="${PROJECT_ROOT}/host-kernel/linux"
+GUEST_KERNEL_DIR="${PROJECT_ROOT}/guest-kernel/linux"
 MODULE_DIR="${PROJECT_ROOT}/modules/npfsm"
 USERLAND_DIR="${PROJECT_ROOT}/userland"
 
 BUILD_DIR="${PROJECT_ROOT}/build"
-HOST_BUILD_DIR="${BUILD_DIR}/host"
+HOST_BUILD_DIR="${HOST_BUILD_DIR:-${BUILD_DIR}/host}"
 GUEST_BUILD_DIR="${BUILD_DIR}/guest"
 PATCHES_DIR="${BUILD_DIR}/patches"
 VM_DIR="${BUILD_DIR}/vm"

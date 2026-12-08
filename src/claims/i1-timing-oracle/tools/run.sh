@@ -158,6 +158,13 @@ do_guest_raw() {
     exec "$QEMU_BIN" "${args[@]}"
 }
 
+do_oracle_guest() {
+    local scratch="${SCRATCH_IMG:-${PROJECT_ROOT}/../../common/build/vm/scratch.img}"
+    require_file "$scratch" "scratch disk (run: src/common/build.sh scratch)"
+    info "Attaching the fault-inject scratch disk ${scratch} as guest /dev/vdb"
+    EXTRA_DRIVE="file=${scratch},if=virtio,format=raw,cache=none" do_guest "$@"
+}
+
 do_guest_stop() {
     local pids
     pids=$(pgrep -f "qemu-system-x86_64.*hostfwd=tcp::${QEMU_SSH_PORT}" 2>/dev/null || true)
@@ -211,7 +218,7 @@ do_scp() {
 }
 
 do_gen_patch() {
-    require_dir "$HOST_KERNEL_DIR" "host-kernel submodule"
+    "$SCRIPT_DIR/fetch-kernels.sh" host
     cd "$HOST_KERNEL_DIR"
     git rev-parse --verify --quiet "$KERNEL_BASE_TAG" >/dev/null \
         || die "Base tag ${KERNEL_BASE_TAG} not found in host-kernel."
@@ -224,8 +231,7 @@ do_gen_patch() {
 }
 
 do_apply_patches() {
-    require_dir "$HOST_KERNEL_DIR" "host-kernel submodule"
-    require_dir "$PATCHES_DIR"     "patch series directory"
+    "$SCRIPT_DIR/fetch-kernels.sh" host
     cd "$HOST_KERNEL_DIR"
     git rev-parse --verify --quiet "$KERNEL_BASE_TAG" >/dev/null \
         || die "Base tag ${KERNEL_BASE_TAG} not found in host-kernel."
@@ -433,6 +439,8 @@ PRIMARY — NPFSM instrument (C fast-path; self-contained boot+measure+teardown)
 GUEST:
   guest [--debug] Launch SEV-SNP guest (QEMU + OVMF). --debug => profile mode
                   (POLICY.DEBUG=1, host may decrypt VMSA); default => match mode.
+  oracle-guest    Same, with the fault-inject scratch disk as /dev/vdb: the guest for
+                  FI_PRIMITIVE=i1 ./run.sh case1|case2 (then tools/run.sh phys-base once).
   guest-raw       Plain KVM guest (no SNP) for smoke tests.
   guest-stop      Kill the background guest (by SSH port ${QEMU_SSH_PORT}).
   ssh [cmd]       SSH into the running guest.
@@ -451,6 +459,7 @@ EOF
 case "${1:-}" in
     install-host)  shift; do_install_host   "$@" ;;
     guest)         shift; do_guest          "$@" ;;
+    oracle-guest)  shift; do_oracle_guest   "$@" ;;
     guest-raw)     do_guest_raw ;;
     guest-stop)    do_guest_stop ;;
     ssh)           shift; do_ssh            "$@" ;;
